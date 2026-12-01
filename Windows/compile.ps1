@@ -67,7 +67,7 @@ function Compile-MSVC {
     $script:foundVcvarsPath = $vcvarsPath
     $script:foundArch = $Arch
 
-    $clArgs = "/nologo /O2 /Ot /GL /Gy /W4 /wd4100 /wd4189 /wd4267 /wd4244 /wd4996 " +
+    $clArgs = "/nologo /utf-8 /O2 /Ot /GL /Gy /W4 /wd4100 /wd4189 /wd4267 /wd4244 /wd4996 " +
               "/D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WARNINGS /DPROXYBRIDGE_EXPORTS /DNDEBUG " +
               "/arch:SSE2 /fp:fast /GS /guard:cf /Qpar " +
               "/I`"$WinDivertPath\include`" " +
@@ -107,7 +107,7 @@ function Compile-GCC {
            "-I`"$WinDivertPath\include`" " +
            "$SourcePath\$SourceFile " +
            "-L`"$WinDivertPath\$Arch`" " +
-           "-lWinDivert -lws2_32 -liphlpapi " +
+           "-lWinDivert -lws2_32 -liphlpapi -lshell32 " +
            "-o $OutputDLL"
 
     Write-Host "Command: $cmd" -ForegroundColor Gray
@@ -332,8 +332,19 @@ if ($success) {
     }
 
     Write-Host "`nBuilding installer..." -ForegroundColor Green
-    $nsisPath = "C:\Program Files (x86)\NSIS\Bin\makensis.exe"
-    if (Test-Path $nsisPath) {
+    $nsisPath = @(
+        Get-Command makensis.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+        $nsisRoots = @((Join-Path (Split-Path -Parent $PSScriptRoot) 'build\NSIS'))
+        foreach ($programFiles in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+            if ($programFiles) { $nsisRoots += Join-Path $programFiles 'NSIS' }
+        }
+        foreach ($nsisRoot in $nsisRoots) {
+            Join-Path $nsisRoot 'Bin\makensis.exe'
+            Join-Path $nsisRoot 'makensis.exe'
+        }
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($nsisPath) {
+        Write-Host "  NSIS: $nsisPath" -ForegroundColor Gray
         Push-Location installer
         $result = & $nsisPath "ProxyBridge.nsi" 2>&1
         Pop-Location
@@ -363,7 +374,8 @@ if ($success) {
             Write-Host $result
         }
     } else {
-        Write-Host "  NSIS not found at: $nsisPath" -ForegroundColor Yellow
+        Write-Host "  makensis.exe not found in PATH, build\NSIS or Program Files." -ForegroundColor Yellow
+        Write-Host "  Install NSIS with the EnVar plug-in to build the installer." -ForegroundColor Yellow
         Write-Host "  Skipping installer creation" -ForegroundColor Yellow
     }
 } else {

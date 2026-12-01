@@ -1,16 +1,174 @@
 #include "pb_internal.h"
+#include <shlobj.h>
+#include <stdarg.h>
+#include <wchar.h>
+
+#pragma comment(lib, "shell32.lib")
 
 // Utilities: logging, string/IP helpers, token parsing, socket setup, base64.
 
-void log_message(const char *msg, ...)
+#define LOG_HOUR_TICKS 36000000000ULL
+#define LOG_KEEP_HOURS 24
+
+typedef struct {
+    const wchar_t *prefix;
+    HANDLE file;
+    ULONGLONG retry_at;
+} LogFile;
+
+static LogFile g_runtime_file = { L"runtime-", INVALID_HANDLE_VALUE, 0 };
+static LogFile g_connection_file = { L"connections-", INVALID_HANDLE_VALUE, 0 };
+static SRWLOCK g_log_lock = SRWLOCK_INIT;
+static wchar_t g_log_dir[MAX_PATH];
+static ULONGLONG g_log_hour, g_log_cleanup_hour;
+
+static ULONGLONG log_hour_now(SYSTEMTIME *time)
 {
-    if (g_log_callback == NULL) return;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    if (time) FileTimeToSystemTime(&ft, time);
+    ULARGE_INTEGER utc;
+    utc.LowPart = ft.dwLowDateTime;
+    utc.HighPart = ft.dwHighDateTime;
+    return utc.QuadPart / LOG_HOUR_TICKS;
+}
+
+static BOOL ensure_log_dir(void)
+{
+    if (g_log_dir[0]) return TRUE;
+    wchar_t root[MAX_PATH], app[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, root)) ||
+        swprintf(app, MAX_PATH, L"%ls\\ProxyBridge", root) < 0 ||
+        (!CreateDirectoryW(app, NULL) && GetLastError() != ERROR_ALREADY_EXISTS))
+        return FALSE;
+    if (swprintf(g_log_dir, MAX_PATH, L"%ls\\logs", app) < 0 ||
+        (!CreateDirectoryW(g_log_dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS))
+        g_log_dir[0] = 0;
+    return g_log_dir[0] != 0;
+}
+
+void log_files_close(void)
+{
+    if (g_runtime_file.file != INVALID_HANDLE_VALUE) CloseHandle(g_runtime_file.file);
+    if (g_connection_file.file != INVALID_HANDLE_VALUE) CloseHandle(g_connection_file.file);
+    g_runtime_file.file = g_connection_file.file = INVALID_HANDLE_VALUE;
+    g_runtime_file.retry_at = g_connection_file.retry_at = 0;
+}
+
+static void log_rotate(ULONGLONG hour)
+{
+    if (g_log_hour == hour) return;
+    log_files_close();
+    g_log_hour = hour;
+}
+
+static void log_delete_expired(const LogFile *log, const wchar_t *cutoff)
+{
+    wchar_t path[MAX_PATH + 64];
+    swprintf(path, ARRAYSIZE(path), L"%ls\\%ls*.log", g_log_dir, log->prefix);
+    WIN32_FIND_DATAW data;
+    HANDLE search = FindFirstFileW(path, &data);
+    if (search == INVALID_HANDLE_VALUE) return;
+    size_t prefix_len = wcslen(log->prefix);
+    do
+    {
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) ||
+            wcsncmp(data.cFileName, log->prefix, prefix_len) != 0) continue;
+        const wchar_t *stamp = data.cFileName + prefix_len;
+        if (wcslen(stamp) != 15 || stamp[8] != L'-' || wcsspn(stamp, L"0123456789") != 8 ||
+            wcsspn(stamp + 9, L"0123456789") != 2 || wcscmp(stamp + 11, L".log") != 0 ||
+            wcsncmp(stamp, cutoff, 11) >= 0) continue;
+        swprintf(path, ARRAYSIZE(path), L"%ls\\%ls", g_log_dir, data.cFileName);
+        DeleteFileW(path);
+    } while (FindNextFileW(search, &data));
+    FindClose(search);
+}
+
+void log_files_cleanup(void)
+{
+    AcquireSRWLockExclusive(&g_log_lock);
+    ULONGLONG hour = log_hour_now(NULL);
+    log_rotate(hour);
+    if (hour > LOG_KEEP_HOURS && g_log_cleanup_hour != hour && ensure_log_dir())
+    {
+        // 等分片内最后一条日志满 24 小时后，再整份删除。
+        ULARGE_INTEGER expiry;
+        expiry.QuadPart = (hour - LOG_KEEP_HOURS) * LOG_HOUR_TICKS;
+        FILETIME ft = { expiry.LowPart, expiry.HighPart };
+        SYSTEMTIME time;
+        wchar_t cutoff[16];
+        FileTimeToSystemTime(&ft, &time);
+        swprintf(cutoff, ARRAYSIZE(cutoff), L"%04u%02u%02u-%02u", time.wYear, time.wMonth, time.wDay, time.wHour);
+        log_delete_expired(&g_runtime_file, cutoff);
+        log_delete_expired(&g_connection_file, cutoff);
+        g_log_cleanup_hour = hour;
+    }
+    ReleaseSRWLockExclusive(&g_log_lock);
+}
+
+static void log_file_write(LogFile *log, const char *message)
+{
+    DWORD last_error = GetLastError();
+    AcquireSRWLockExclusive(&g_log_lock);
+    SYSTEMTIME time;
+    log_rotate(log_hour_now(&time));
+    ULONGLONG ticks = GetTickCount64();
+    if (log->file == INVALID_HANDLE_VALUE && ticks >= log->retry_at)
+    {
+        if (ensure_log_dir())
+        {
+            wchar_t path[MAX_PATH + 64];
+            swprintf(path, ARRAYSIZE(path), L"%ls\\%ls%04u%02u%02u-%02u.log", g_log_dir, log->prefix,
+                     time.wYear, time.wMonth, time.wDay, time.wHour);
+            log->file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (log->file == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) g_log_dir[0] = 0;
+        }
+        log->retry_at = ticks + 30000;
+    }
+    if (log->file != INVALID_HANDLE_VALUE)
+    {
+        char line[LOG_BUFFER_SIZE + 128];
+        int prefix = snprintf(line, sizeof(line), "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ [pid=%lu tid=%lu] ",
+                              time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond,
+                              time.wMilliseconds, g_current_process_id, GetCurrentThreadId());
+        char *p = line + prefix;
+        for (; *message && p < line + sizeof(line) - 2; message++)
+            *p++ = (*message == '\r' || *message == '\n' || *message == '\t') ? ' ' : *message;
+        *p++ = '\r';
+        *p++ = '\n';
+        DWORD written, length = (DWORD)(p - line);
+        if (!WriteFile(log->file, line, length, &written, NULL) || written != length)
+        {
+            CloseHandle(log->file);
+            log->file = INVALID_HANDLE_VALUE;
+            log->retry_at = ticks + 30000;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_log_lock);
+    SetLastError(last_error);
+}
+
+void log_connection_file(const char *msg, ...)
+{
     char buffer[LOG_BUFFER_SIZE];
     va_list args;
     va_start(args, msg);
     vsnprintf(buffer, sizeof(buffer), msg, args);
     va_end(args);
-    g_log_callback(buffer);
+    log_file_write(&g_connection_file, buffer);
+}
+
+void log_message(const char *msg, ...)
+{
+    char buffer[LOG_BUFFER_SIZE];
+    va_list args;
+    va_start(args, msg);
+    vsnprintf(buffer, sizeof(buffer), msg, args);
+    va_end(args);
+    log_file_write(&g_runtime_file, buffer);
+    LogCallback callback = g_log_callback;
+    if (callback) callback(buffer);
 }
 
 // Extract filename from full path  C:\path\chrome.exe  >> chrome.exe

@@ -669,7 +669,12 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
 
     if (connect(socks_sock, (struct sockaddr *)&socks_addr, sizeof(socks_addr)) == SOCKET_ERROR)
     {
-        log_message("[RELAY] Failed to connect to proxy %s:%d (%d)", proxy->host, proxy->port, WSAGetLastError());
+        int error = WSAGetLastError();
+        char target[INET6_ADDRSTRLEN] = "?", upstream[INET_ADDRSTRLEN] = "?";
+        inet_ntop(is_ipv6 ? AF_INET6 : AF_INET, meta.dest, target, sizeof(target));
+        inet_ntop(AF_INET, &proxy_ip, upstream, sizeof(upstream));
+        log_message("[RELAY] Failed to connect to proxy %s:%u (IP %s, Winsock error %d, app_pid=%lu, rule_id=%u, proxy_id=%u, dst=[%s]:%u)",
+                    proxy->host, proxy->port, upstream, error, meta.pid, meta.rule_id, proxy->config_id, target, dest_port);
         closesocket(client_sock);
         closesocket(socks_sock);
         return 0;

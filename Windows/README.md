@@ -244,6 +244,13 @@ TCP connection** and **every new UDP flow** instead (a UDP flow is one local por
 logged again only after 30 seconds of silence, so busy or blocked UDP senders do not flood the log). The setting is
 saved per profile. It only changes what is listed: rules are applied to the same connections either way.
 
+**Log files.** The Windows engine writes two UTF-8 logs under `%LOCALAPPDATA%\ProxyBridge\logs` for the account
+running the engine. In service mode this is the LocalSystem profile's `AppData\Local\ProxyBridge\logs` directory.
+`connections-YYYYMMDD-HH.log` records TCP/UDP routing decisions with process, endpoints, rule and proxy details.
+It follows the profile's connection logging and **Log Every Connection** settings. `runtime-YYYYMMDD-HH.log`
+records engine activity and errors with timestamps and process/thread IDs. Files rotate hourly in UTC. The engine
+removes each hourly file 24 hours after the end of its hour, on startup and while running.
+
 **Note:** Adding a rule with action **PROXY** while no proxy is configured will fall back to a direct connection. Configure at least one proxy server before using PROXY rules.
 
 ### Command Line Interface (CLI)
@@ -464,15 +471,19 @@ The script automatically:
 - Builds `ProxyBridge.exe` (C GUI, MSVC, self-contained)
 - Copies all outputs to `Windows\output\`
 
+To build the installer, install [NSIS](https://nsis.sourceforge.io/Download) and its
+[EnVar plug-in](https://nsis.sourceforge.io/EnVar_plug-in). For a project-local setup, extract NSIS into
+`build\NSIS` at the repository root and place the Unicode `EnVar.dll` in `build\NSIS\Plugins\x86-unicode`.
+
 ### Manual Build - DLL (MSVC)
 
 ```powershell
 # From a Visual Studio Developer Command Prompt
-cl /O2 /GL /W4 /D_WIN32_WINNT=0x0601 /DNDEBUG /GS /guard:cf ^
+cl /utf-8 /O2 /GL /W4 /D_WIN32_WINNT=0x0601 /DNDEBUG /GS /guard:cf ^
    /I"path\to\windivert\include" ^
    ProxyBridge.c /LD ^
    /link /LTCG /OPT:REF /RELEASE /DYNAMICBASE /NXCOMPAT ^
-   WinDivert.lib ws2_32.lib iphlpapi.lib ^
+   WinDivert.lib ws2_32.lib iphlpapi.lib shell32.lib ^
    /OUT:ProxyBridgeCore.dll
 ```
 
@@ -482,7 +493,7 @@ cl /O2 /GL /W4 /D_WIN32_WINNT=0x0601 /DNDEBUG /GS /guard:cf ^
 gcc -O2 -Wall -D_WIN32_WINNT=0x0601 -shared ^
     -I"C:\WinDivert-2.2.2-A\include" ^
     ProxyBridge.c ^
-    -L"C:\WinDivert-2.2.2-A\x64" -lWinDivert -lws2_32 -liphlpapi ^
+    -L"C:\WinDivert-2.2.2-A\x64" -lWinDivert -lws2_32 -liphlpapi -lshell32 ^
     -o ProxyBridgeCore.dll
 ```
 

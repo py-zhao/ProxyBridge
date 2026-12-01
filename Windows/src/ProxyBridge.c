@@ -40,7 +40,7 @@ SOCKET udp_relay_socket6 = INVALID_SOCKET;
 volatile BOOL running = FALSE;
 DWORD g_current_process_id = 0;
 
-BOOL g_traffic_logging_enabled = TRUE;
+volatile BOOL g_traffic_logging_enabled = TRUE;
 
 DNS_CACHE_ENTRY    *g_dns_cache[DNS_CACHE_BUCKETS];
 DNS_CACHE_ENTRY_V6 *g_dns_cache_v6[DNS_CACHE_BUCKETS];
@@ -157,6 +157,53 @@ static BOOL pb_divert_send(HANDLE h, PVOID pkt, UINT len, const WINDIVERT_ADDRES
 }
 #define WinDivertSend(h, p, l, s, a) pb_divert_send((h), (p), (l), (a))
 
+static BOOL connection_logging_active(void)
+{
+    return g_traffic_logging_enabled || g_connection_callback != NULL;
+}
+
+static void log_connection_decision(BOOL ipv6, BOOL udp, DWORD pid,
+                                    const void *src, UINT16 src_port, const void *dst, UINT16 dst_port,
+                                    RuleAction action, UINT32 proxy_id)
+{
+    ConnectionCallback callback = g_connection_callback;
+    BOOL write_file = g_traffic_logging_enabled;
+    if (!pid || (!write_file && !callback)) return;
+
+    char process[MAX_PROCESS_NAME];
+    if (!get_process_name_from_pid(pid, process, sizeof(process))) return;
+
+    // 保留原先的 IPv4 键和 IPv6 折叠键，沿用连接日志去重设置。
+    UINT32 words[4] = {0};
+    memcpy(words, dst, ipv6 ? 16 : 4);
+    UINT32 key = words[0] ^ words[1] ^ words[2] ^ words[3];
+    if (!connection_log_wanted(pid, key, dst_port, src_port, udp, action)) return;
+
+    int family = ipv6 ? AF_INET6 : AF_INET;
+    char dst_ip[INET6_ADDRSTRLEN] = "?";
+    inet_ntop(family, dst, dst_ip, sizeof(dst_ip));
+    const char *verdict = action == RULE_ACTION_PROXY ? "Proxy" : action == RULE_ACTION_BLOCK ? "Blocked" : "Direct";
+    const PROXY_CONFIG *proxy = action == RULE_ACTION_PROXY ? find_proxy_config(proxy_id) : NULL;
+    const char *suffix = udp ? " (UDP)" : "";
+    char info[320];
+    if (proxy)
+        snprintf(info, sizeof(info), "%s %s://%s:%u%s", verdict, proxy->type == PROXY_TYPE_HTTP ? "HTTP" : "SOCKS5",
+                 proxy->host, proxy->port, suffix);
+    else
+        snprintf(info, sizeof(info), "%s%s", verdict, suffix);
+
+    if (write_file)
+    {
+        char src_ip[INET6_ADDRSTRLEN] = "?";
+        inet_ntop(family, src, src_ip, sizeof(src_ip));
+        log_connection_file("%s %s app_pid=%lu image=\"%s\" src=[%s]:%u dst=[%s]:%u rule_id=%u proxy_id=%u route=\"%s\"",
+                            ipv6 ? "IPv6" : "IPv4", udp ? "UDP" : "TCP", pid, process, src_ip, src_port,
+                            dst_ip, dst_port, g_tl_rule_id, proxy ? proxy->config_id : proxy_id, info);
+    }
+    if (callback) callback(extract_filename(process), pid, dst_ip, dst_port, info);
+    if (write_file) add_logged_connection(pid, key, dst_port, action);
+}
+
 DWORD WINAPI packet_processor(LPVOID arg)
 {
     unsigned char packet[MAXBUF];
@@ -248,7 +295,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         continue;
                     }
 
-                    if (!g_has_active_rules && g_connection_callback == NULL)
+                    if (!g_has_active_rules && !connection_logging_active())
                     {
                         WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                         continue;
@@ -280,31 +327,8 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (action6u == RULE_ACTION_PROXY && (dp == 546 || dp == 547))
                         action6u = RULE_ACTION_DIRECT;
 
-                    if (g_connection_callback != NULL && pid6u > 0)
-                    {
-                        // Fold the 128-bit destination into a 32-bit key so the log-dedup
-                        // table distinguishes different IPv6 hosts. Passing 0 (as before)
-                        // collapsed every IPv6 destination on the same port/action into one
-                        // key, causing distinct hosts to be dropped as duplicates.
-                        const UINT32 *dw6 = (const UINT32 *)ipv6_header->DstAddr;
-                        UINT32 v6key = dw6[0] ^ dw6[1] ^ dw6[2] ^ dw6[3];
-
-                        char pname[MAX_PROCESS_NAME];
-                        if (get_process_name_from_pid(pid6u, pname, sizeof(pname)))
-                        {
-                            if (connection_log_wanted(pid6u, v6key, dp, sp, TRUE, action6u))
-                            {
-                                char dstr[64];
-                                inet_ntop(AF_INET6, ipv6_header->DstAddr, dstr, sizeof(dstr));
-                                char pinfo[128];
-                                if (action6u==RULE_ACTION_PROXY){PROXY_CONFIG*pc=find_proxy_config(pcid6u);if(pc)snprintf(pinfo,sizeof(pinfo),"Proxy %s://%s:%d (UDP)",pc->type==PROXY_TYPE_HTTP?"HTTP":"SOCKS5",pc->host,pc->port);else snprintf(pinfo,sizeof(pinfo),"Proxy (UDP)");}
-                                else if(action6u==RULE_ACTION_DIRECT) snprintf(pinfo,sizeof(pinfo),"Direct (UDP)");
-                                else snprintf(pinfo,sizeof(pinfo),"Blocked (UDP)");
-                                g_connection_callback(extract_filename(pname),pid6u,dstr,dp,pinfo);
-                                if(g_traffic_logging_enabled) add_logged_connection(pid6u,v6key,dp,action6u);
-                            }
-                        }
-                    }
+                    log_connection_decision(TRUE, TRUE, pid6u, ipv6_header->SrcAddr, sp, ipv6_header->DstAddr, dp,
+                                            action6u, pcid6u);
 
                     if (action6u == RULE_ACTION_BLOCK) continue;
 
@@ -453,7 +477,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     continue;
                 }
 
-                if (!g_has_active_rules && g_connection_callback == NULL)
+                if (!g_has_active_rules && !connection_logging_active())
                 {
                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                     continue;
@@ -477,46 +501,9 @@ DWORD WINAPI packet_processor(LPVOID arg)
                         action6 = RULE_ACTION_DIRECT;
                 }
 
-                if (g_connection_callback != NULL && tcp_header->Syn && !tcp_header->Ack && pid6 > 0)
-                {
-                    // Fold the 128-bit destination into a 32-bit dedup key so different
-                    // IPv6 hosts aren't collapsed into one entry (see IPv6 UDP path).
-                    const UINT32 *dw6 = (const UINT32 *)ipv6_header->DstAddr;
-                    UINT32 v6key = dw6[0] ^ dw6[1] ^ dw6[2] ^ dw6[3];
-
-                    char process_name[MAX_PROCESS_NAME];
-                    if (get_process_name_from_pid(pid6, process_name, sizeof(process_name)))
-                    {
-                        if (connection_log_wanted(pid6, v6key, dp, sp, FALSE, action6))
-                        {
-                            char dest_ip_str[64];
-                            const UINT8 *d6 = (const UINT8*)ipv6_header->DstAddr;
-                            inet_ntop(AF_INET6, d6, dest_ip_str, sizeof(dest_ip_str));
-
-                            char proxy_info[128];
-                            if (action6 == RULE_ACTION_PROXY)
-                            {
-                                PROXY_CONFIG *pcfg = find_proxy_config(proxy_config_id6);
-                                if (pcfg != NULL)
-                                    snprintf(proxy_info, sizeof(proxy_info), "Proxy %s://%s:%d",
-                                        pcfg->type == PROXY_TYPE_HTTP ? "HTTP" : "SOCKS5",
-                                        pcfg->host, pcfg->port);
-                                else
-                                    snprintf(proxy_info, sizeof(proxy_info), "Proxy");
-                            }
-                            else if (action6 == RULE_ACTION_DIRECT)
-                                snprintf(proxy_info, sizeof(proxy_info), "Direct");
-                            else
-                                snprintf(proxy_info, sizeof(proxy_info), "Blocked");
-
-                            const char *display_name = extract_filename(process_name);
-                            g_connection_callback(display_name, pid6, dest_ip_str, dp, proxy_info);
-
-                            if (g_traffic_logging_enabled)
-                                add_logged_connection(pid6, v6key, dp, action6);
-                        }
-                    }
-                }
+                if (tcp_header->Syn && !tcp_header->Ack)
+                    log_connection_decision(TRUE, FALSE, pid6, ipv6_header->SrcAddr, sp, ipv6_header->DstAddr, dp,
+                                            action6, proxy_config_id6);
 
                 if (action6 == RULE_ACTION_DIRECT)
                 {
@@ -634,7 +621,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     UINT16 dest_port = ntohs(udp_header->DstPort);
 
                     // if no rule configuree all connection direct with no checks avoid unwanted memory and pocessing whcich could delay
-                    if (!g_has_active_rules && g_connection_callback == NULL)
+                    if (!g_has_active_rules && !connection_logging_active())
                     {
                         // No rules and no logging - pass through immediately (no checksum needed for unmodified packets)
                         WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
@@ -669,50 +656,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                     if (action == RULE_ACTION_PROXY && (dest_port == 67 || dest_port == 68))
                         action = RULE_ACTION_DIRECT;
 
-                    // only log if callback is set
-                    // reuse pid from check_process_rule
-                    // CLI use no log flag
-                    if (g_connection_callback != NULL && pid > 0)
-                    {
-                        char process_name[MAX_PROCESS_NAME];
-
-                        if (pid > 0 && get_process_name_from_pid(pid, process_name, sizeof(process_name)))
-                        {
-                            if (connection_log_wanted(pid, dest_ip, dest_port, src_port, TRUE, action))
-                            {
-                                char dest_ip_str[32];
-                                format_ip_address(dest_ip, dest_ip_str, sizeof(dest_ip_str));
-
-                                char proxy_info[128];
-                                if (action == RULE_ACTION_PROXY)
-                                {
-                                    PROXY_CONFIG *pcfg = find_proxy_config(proxy_config_id);
-                                    if (pcfg != NULL)
-                                        snprintf(proxy_info, sizeof(proxy_info), "Proxy %s://%s:%d (UDP)",
-                                            pcfg->type == PROXY_TYPE_HTTP ? "HTTP" : "SOCKS5",
-                                            pcfg->host, pcfg->port);
-                                    else
-                                        snprintf(proxy_info, sizeof(proxy_info), "Proxy (UDP)");
-                                }
-                                else if (action == RULE_ACTION_DIRECT)
-                                {
-                                    snprintf(proxy_info, sizeof(proxy_info), "Direct (UDP)");
-                                }
-                                else if (action == RULE_ACTION_BLOCK)
-                                {
-                                    snprintf(proxy_info, sizeof(proxy_info), "Blocked (UDP)");
-                                }
-
-                                const char* display_name = extract_filename(process_name);
-                                g_connection_callback(display_name, pid, dest_ip_str, dest_port, proxy_info);
-
-                                if (g_traffic_logging_enabled)
-                                {
-                                    add_logged_connection(pid, dest_ip, dest_port, action);
-                                }
-                            }
-                        }
-                    }
+                    log_connection_decision(FALSE, TRUE, pid, &src_ip, src_port, &dest_ip, dest_port, action, proxy_config_id);
 
                     if (action == RULE_ACTION_BLOCK)
                     {
@@ -902,7 +846,7 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 }
 
                 // avoid rule pocess and packet process if no rules
-                if (!g_has_active_rules && g_connection_callback == NULL)
+                if (!g_has_active_rules && !connection_logging_active())
                 {
                     WinDivertSend(windivert_handle, packet, packet_len, NULL, &addr);
                     continue;
@@ -922,49 +866,9 @@ DWORD WINAPI packet_processor(LPVOID arg)
                 if (action == RULE_ACTION_PROXY && is_broadcast_or_multicast(orig_dest_ip))
                     action = RULE_ACTION_DIRECT;
 
-                // only new TCP/SYN inital fist packet
-                if (g_connection_callback != NULL && tcp_header->Syn && !tcp_header->Ack && pid > 0)
-                {
-                    char process_name[MAX_PROCESS_NAME];
-                    if (pid > 0 && get_process_name_from_pid(pid, process_name, sizeof(process_name)))
-                    {
-                        if (connection_log_wanted(pid, orig_dest_ip, orig_dest_port, src_port, FALSE, action))
-                        {
-                            char dest_ip_str[32];
-                            snprintf(dest_ip_str, sizeof(dest_ip_str), "%d.%d.%d.%d",
-                                (orig_dest_ip >> 0) & 0xFF, (orig_dest_ip >> 8) & 0xFF,
-                                (orig_dest_ip >> 16) & 0xFF, (orig_dest_ip >> 24) & 0xFF);
-
-                            char proxy_info[128];
-                            if (action == RULE_ACTION_PROXY)
-                            {
-                                PROXY_CONFIG *pcfg = find_proxy_config(proxy_config_id);
-                                if (pcfg != NULL)
-                                    snprintf(proxy_info, sizeof(proxy_info), "Proxy %s://%s:%d",
-                                        pcfg->type == PROXY_TYPE_HTTP ? "HTTP" : "SOCKS5",
-                                        pcfg->host, pcfg->port);
-                                else
-                                    snprintf(proxy_info, sizeof(proxy_info), "Proxy");
-                            }
-                            else if (action == RULE_ACTION_DIRECT)
-                            {
-                                snprintf(proxy_info, sizeof(proxy_info), "Direct");
-                            }
-                            else if (action == RULE_ACTION_BLOCK)
-                            {
-                                snprintf(proxy_info, sizeof(proxy_info), "Blocked");
-                            }
-
-                            const char* display_name = extract_filename(process_name);
-                            g_connection_callback(display_name, pid, dest_ip_str, orig_dest_port, proxy_info);
-
-                            if (g_traffic_logging_enabled)
-                            {
-                                add_logged_connection(pid, orig_dest_ip, orig_dest_port, action);
-                            }
-                        }
-                    }
-                }
+                if (tcp_header->Syn && !tcp_header->Ack)
+                    log_connection_decision(FALSE, FALSE, pid, &src_ip, src_port, &orig_dest_ip, orig_dest_port,
+                                            action, proxy_config_id);
 
                 if (action == RULE_ACTION_DIRECT)
                 {
@@ -1118,11 +1022,13 @@ PROXYBRIDGE_API void ProxyBridge_SetConnectionCallback(ConnectionCallback callba
 
 PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable)
 {
-    g_traffic_logging_enabled = enable;
+    BOOL changed = g_traffic_logging_enabled != (enable != FALSE);
+    g_traffic_logging_enabled = enable != FALSE;
     if (!enable)
     {
         clear_logged_connections();
     }
+    if (changed) log_message("Connection logging %s", enable ? "enabled" : "disabled");
 }
 
 PROXYBRIDGE_API void ProxyBridge_ClearConnectionLogs(void)
@@ -1144,6 +1050,7 @@ DWORD WINAPI cleanup_worker(LPVOID arg)
             cleanup_stale_connections();
             cleanup_stale_pid_cache();
             cleanup_stale_dns_cache();
+            log_files_cleanup();
         }
     }
     return 0;
@@ -1222,6 +1129,10 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     if (running)
         return FALSE;
 
+    log_files_cleanup();
+    log_message("Starting ProxyBridge %s (enabled=%d, connection logging=%d, log every connection=%d)",
+                VERSION, g_proxy_enabled, g_traffic_logging_enabled, g_log_every_connection);
+
     InitializeSRWLock(&lock);
     dns_cache_init();
     udp_direct_reset();
@@ -1240,6 +1151,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     proxy_thread = CreateThread(NULL, 1, local_proxy_server, NULL, 0, NULL);
     if (proxy_thread == NULL)
     {
+        log_message("Failed to create TCP relay thread (Win32 error %lu)", GetLastError());
         running = FALSE;
         return FALSE;
     }
@@ -1248,6 +1160,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     cleanup_thread = CreateThread(NULL, 1, cleanup_worker, NULL, 0, NULL);
     if (cleanup_thread == NULL)
     {
+        log_message("Failed to create cleanup thread (Win32 error %lu)", GetLastError());
         running = FALSE;
         WaitForSingleObject(proxy_thread, INFINITE);
         CloseHandle(proxy_thread);
@@ -1260,6 +1173,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         udp_relay_thread = CreateThread(NULL, 1, udp_relay_server, NULL, 0, NULL);
         if (udp_relay_thread == NULL)
         {
+            log_message("Failed to create UDP relay thread (Win32 error %lu)", GetLastError());
             running = FALSE;
             WaitForSingleObject(cleanup_thread, INFINITE);
             CloseHandle(cleanup_thread);
@@ -1351,6 +1265,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         packet_thread[i] = CreateThread(NULL, 0, packet_processor, NULL, 0, NULL);
         if (packet_thread[i] == NULL)
         {
+            log_message("Failed to create packet processor thread (Win32 error %lu)", GetLastError());
             running = FALSE;
             for (int j = 0; j < i; j++)
             {
@@ -1517,6 +1432,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
             WSACleanup();
             if (running)
                 ProxyBridge_Stop();
+            if (lpReserved == NULL)
+                log_files_close();
             // Close all proxy config UDP sockets
             for (int i = 0; i < g_proxy_config_count; i++)
             {

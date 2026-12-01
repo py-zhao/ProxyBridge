@@ -49,7 +49,7 @@ typedef char pb_fd_setsize_fits_all_proxies[(FD_SETSIZE >= 2 * MAX_PROXY_CONFIGS
 #define SOCKS5_BUFFER_SIZE 1024
 #define HTTP_BUFFER_SIZE 1024
 #define FILTER_BUFFER_SIZE 1024
-#define LOG_BUFFER_SIZE 1024
+#define LOG_BUFFER_SIZE 2048
 #define MAX_LIST_SIZE 65536  // max byte length for semicolon-delimited host/port/process lists
 
 typedef struct PROCESS_RULE {
@@ -217,7 +217,7 @@ extern SOCKET udp_relay_socket;
 extern SOCKET udp_relay_socket6;
 extern volatile BOOL running;
 extern DWORD g_current_process_id;
-extern BOOL g_traffic_logging_enabled;
+extern volatile BOOL g_traffic_logging_enabled;
 extern DNS_CACHE_ENTRY    *g_dns_cache[DNS_CACHE_BUCKETS];
 extern DNS_CACHE_ENTRY_V6 *g_dns_cache_v6[DNS_CACHE_BUCKETS];
 extern SRWLOCK             g_dns_cache_lock;
@@ -260,6 +260,9 @@ static __forceinline void port_clear(UINT16 p)
 
 // ---- pb_util.c ----
 void log_message(const char *msg, ...);
+void log_connection_file(const char *msg, ...);
+void log_files_cleanup(void);
+void log_files_close(void);
 const char* extract_filename(const char* path);
 char* skip_whitespace(char *str);
 void format_ip_address(UINT32 ip, char *buffer, size_t size);
