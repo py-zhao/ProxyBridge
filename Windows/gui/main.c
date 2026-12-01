@@ -20,6 +20,7 @@
 #include <commdlg.h>
 #include <richedit.h>
 #define COBJMACROS
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
@@ -160,7 +161,7 @@ static void ApplyZoom(HWND hwnd);
 static void LayoutMain(HWND hwnd);
 static void RelocalizeUI(HWND hwnd);
 static UINT32 EngineAddRule(PBRule* r);
-static void EngineEditRule(PBRule* r);
+static BOOL EngineEditRule(PBRule* r);
 INT_PTR CALLBACK ServersDlgProc(HWND, UINT, WPARAM, LPARAM);
 INT_PTR CALLBACK ServerEditDlgProc(HWND, UINT, WPARAM, LPARAM);
 INT_PTR CALLBACK RulesDlgProc(HWND, UINT, WPARAM, LPARAM);
@@ -209,8 +210,31 @@ static void PBConnCb(const char* proc, DWORD pid, const char* ip, unsigned short
     free(wp); free(wi); free(wf);
 }
 
-// profile apply / persist
-static void SaveActive(void) { PB_ProfileSave(g_activeProfile, &g_profile); }
+static void RememberServiceProfile(UINT64 stamp)
+{
+    if (g_api.dll || !stamp) return;
+    PBProfileIds ids = {0};
+    ids.stamp = stamp;
+    ids.cfgCount = g_profile.cfgCount;
+    ids.ruleCount = g_profile.ruleCount;
+    for (UINT32 i = 0; i < ids.cfgCount; i++)
+    {
+        ids.cfg[i] = g_profile.cfg[i].nativeId;
+        if (!ids.cfg[i]) return;
+    }
+    for (UINT32 i = 0; i < ids.ruleCount; i++)
+    {
+        ids.rule[i] = g_profile.rule[i].nativeId;
+        if (!ids.rule[i]) return;
+    }
+    IpcSaveProfile(&ids);
+}
+
+static void SaveActive(void)
+{
+    if (PB_ProfileSave(g_activeProfile, &g_profile) && !g_api.dll)
+        RememberServiceProfile(PB_ProfileStamp(g_activeProfile));
+}
 
 static UINT32 ResolveNativeCfg(UINT32 storedId)
 {
@@ -265,6 +289,34 @@ static void ApplyRules(void)
     }
 }
 
+static BOOL StartOrAttachEngine(UINT64 stamp)
+{
+    if (!g_api.dll)
+    {
+        PBProfileIds ids = {0};
+        BOOL active, enabled;
+        if (!IpcGetProfile(&ids, &active, &enabled)) return FALSE;
+        if (stamp && ids.stamp == stamp && ids.cfgCount == (UINT32)g_profile.cfgCount &&
+            ids.ruleCount == (UINT32)g_profile.ruleCount)
+        {
+            // 配置一致时恢复编号，继续使用服务已有的转发连接。
+            for (UINT32 i = 0; i < ids.cfgCount; i++) g_profile.cfg[i].nativeId = ids.cfg[i];
+            for (UINT32 i = 0; i < ids.ruleCount; i++) g_profile.rule[i].nativeId = ids.rule[i];
+            g_proxyEnabled = enabled;
+            return active || g_api.Start();
+        }
+        if (!IpcResetProfile()) return FALSE;
+        if (active) g_proxyEnabled = enabled;
+    }
+    g_api.SetTrafficLoggingEnabled(g_trafficLog);
+    g_api.SetLogEveryConnection(g_logEvery);
+    g_api.SetEnabled(g_proxyEnabled);
+    ApplyConfigs();
+    ApplyRules();
+    RememberServiceProfile(stamp);
+    return g_api.Start();
+}
+
 // Add one rule to the engine, returning its (stable) native id. Enable state applied too.
 static UINT32 EngineAddRule(PBRule* r)
 {
@@ -278,15 +330,16 @@ static UINT32 EngineAddRule(PBRule* r)
     return id;
 }
 // Edit an existing rule in place - keeps the same native id and list position.
-static void EngineEditRule(PBRule* r)
+static BOOL EngineEditRule(PBRule* r)
 {
+    if (!r->nativeId) return TRUE;
     EngineStr* s = EngineStrings(r);
-    if (!s) return;
-    g_api.EditRule(r->nativeId, s->proc, s->ips, s->ports, s->doms,
-                   (PBRuleProtocol)ProtoIdx(r->proto), (PBRuleAction)ActionIdx(r->action),
-                   ResolveNativeCfg(r->cfgStoredId), r->localhost != 0);
-    if (r->enabled) g_api.EnableRule(r->nativeId); else g_api.DisableRule(r->nativeId);
+    if (!s) return FALSE;
+    BOOL edited = g_api.EditRule(r->nativeId, s->proc, s->ips, s->ports, s->doms,
+                                (PBRuleProtocol)ProtoIdx(r->proto), (PBRuleAction)ActionIdx(r->action),
+                                ResolveNativeCfg(r->cfgStoredId), r->localhost != 0);
     free(s);
+    return edited && (r->enabled ? g_api.EnableRule(r->nativeId) : g_api.DisableRule(r->nativeId));
 }
 
 static void UnapplyProfile(void)
@@ -300,6 +353,7 @@ static void SwitchToProfile(const wchar_t* name)
     UnapplyProfile();
     PB_SetActiveProfile(name);
     lstrcpynW(g_activeProfile, name, PB_NAME_MAX);
+    UINT64 stamp = g_api.dll ? 0 : PB_ProfileStamp(name);
     PB_ProfileLoad(name, &g_profile);
     g_trafficLog = g_profile.trafficLogging;
     g_closeToTray = g_profile.closeToTray;
@@ -311,6 +365,7 @@ static void SwitchToProfile(const wchar_t* name)
     g_api.SetLogEveryConnection(g_logEvery);
     ApplyConfigs();
     ApplyRules();
+    RememberServiceProfile(stamp);
     SyncMenuChecks(g_hMain);
     RebuildProfileMenu(g_hMain);
     UpdateTitle();
@@ -326,6 +381,21 @@ static void UpdateTitle(void)
 // Add an owner-drawn top-level menu item (so the menu row can be taller). The label pointer
 // (a stable T() string) is kept as item data (for WM_DRAWITEM) and as the string (so Alt
 // mnemonics still work).
+static void OpenLogFolder(HWND hwnd)
+{
+    wchar_t root[MAX_PATH], path[MAX_PATH];
+    int folder = g_api.dll ? CSIDL_LOCAL_APPDATA : CSIDL_COMMON_APPDATA;
+    const wchar_t *suffix = g_api.dll ? L"ProxyBridge\\logs" : L"ProxyBridgeLogs";
+    if (SUCCEEDED(SHGetFolderPathW(NULL, folder, NULL, SHGFP_TYPE_CURRENT, root)) &&
+        swprintf(path, ARRAYSIZE(path), L"%ls\\%ls", root, suffix) > 0)
+    {
+        DWORD attrs = GetFileAttributesW(path);
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+            (INT_PTR)ShellExecuteW(hwnd, L"open", path, NULL, NULL, SW_SHOWNORMAL) > 32) return;
+    }
+    MessageBoxW(hwnd, T(S_ERR_LOG_FOLDER), APP_TITLE, MB_OK | MB_ICONWARNING);
+}
+
 static void AppendTopMenu(HMENU bar, HMENU sub, const wchar_t* label)
 {
     MENUITEMINFOW mii; ZeroMemory(&mii, sizeof(mii)); mii.cbSize = sizeof(mii);
@@ -388,6 +458,7 @@ static void BuildMainMenu(HWND hwnd)
 
     HMENU help = CreatePopupMenu();
     AppendMenuW(help, MF_STRING, IDM_HELP_DOCS,   T(S_M_DOCS));
+    AppendMenuW(help, MF_STRING, IDM_HELP_LOG_FOLDER, T(S_M_LOG_FOLDER));
     AppendMenuW(help, MF_STRING, IDM_HELP_UPDATE, T(S_M_UPDATE));
     AppendMenuW(help, MF_SEPARATOR, 0, NULL);
     AppendMenuW(help, MF_STRING, IDM_HELP_ABOUT,  T(S_M_ABOUT));
@@ -757,7 +828,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (_wcsicmp(g_nameResult, g_activeProfile) != 0)
                 {
                     if (PB_ProfileRename(g_activeProfile, g_nameResult))
-                    { lstrcpynW(g_activeProfile, g_nameResult, PB_NAME_MAX); RebuildProfileMenu(hwnd); UpdateTitle(); }
+                    {
+                        lstrcpynW(g_activeProfile, g_nameResult, PB_NAME_MAX);
+                        if (!g_api.dll) RememberServiceProfile(PB_ProfileStamp(g_activeProfile));
+                        RebuildProfileMenu(hwnd); UpdateTitle();
+                    }
                     else MessageBoxW(hwnd, T(S_ERR_IMPORT), APP_TITLE, MB_OK | MB_ICONERROR);
                 }
             }
@@ -839,6 +914,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDM_HELP_DOCS:
             ShellExecuteW(hwnd, L"open", L"https://proxybridge.interceptsuite.com/docs/", NULL, NULL, SW_SHOWNORMAL);
             return 0;
+        case IDM_HELP_LOG_FOLDER:
+            OpenLogFolder(hwnd);
+            return 0;
         case IDM_HELP_UPDATE:
             UpdStartCheck(hwnd, TRUE);   // manual: also reports "up to date" / errors
             return 0;
@@ -859,7 +937,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         FlowsActivate(hwnd, FALSE);
         KillTimer(hwnd, TIMER_FLOWS_EXPIRE);
         FlowsClear();
-        if (g_api.Stop) g_api.Stop();
+        if (!g_api.dll) PB_CloseService();
+        else
+        {
+            if (g_api.Stop) g_api.Stop();
+            if (g_api.SetLogCallback) g_api.SetLogCallback(NULL);
+            if (g_api.SetConnectionCallback) g_api.SetConnectionCallback(NULL);
+        }
         TrayRemove();
         KillTimer(hwnd, TIMER_LOG);
         LogStoreFree(&g_connStore);    // release buffered + pending log lines + the lock
@@ -955,6 +1039,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
 
     // Load the active profile.
     PB_GetActiveProfile(g_activeProfile, PB_NAME_MAX);
+    UINT64 profile_stamp = PB_ProfileStamp(g_activeProfile);
     PB_ProfileLoad(g_activeProfile, &g_profile);
     g_trafficLog  = g_profile.trafficLogging;
     g_closeToTray = g_profile.closeToTray;
@@ -1030,18 +1115,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     RebuildProfileMenu(g_hMain);
     UpdateTitle();
 
-    // Wire callbacks + toggles, add configs (before Start so the UDP relay starts), start,
-    // then add rules.
-    g_api.SetTrafficLoggingEnabled(g_trafficLog);
-    g_api.SetLogEveryConnection(g_logEvery);
-    g_api.SetEnabled(g_proxyEnabled);
+    // 先订阅事件，再复用服务中的配置或启动引擎。
     g_api.SetLogCallback(PBLogCb);
     g_api.SetConnectionCallback(PBConnCb);
-    ApplyConfigs();
-    g_started = g_api.Start();
-    if (g_started) { ApplyRules(); LogStoreAdd(&g_actStore, T(S_STARTED)); }
-    else LogStoreAdd(&g_actStore, T(S_STARTFAIL));
-    UpdateMainStatus();
+    g_started = StartOrAttachEngine(profile_stamp);
+    LogStoreAdd(&g_actStore, T(g_started ? S_STARTED : S_STARTFAIL));
+    SyncMenuChecks(g_hMain);
+    UpdateTitle();
 
     if (startMinimized) ShowWindow(g_hMain, SW_HIDE);   // launched by the logon task
     else

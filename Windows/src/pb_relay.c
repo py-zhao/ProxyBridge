@@ -597,9 +597,10 @@ volatile LONG g_handler_threads = 0;
 
 static DWORD WINAPI connection_handler_impl(LPVOID arg);
 
-// Every handshake thread is counted from the moment it is created until it returns, so that
-// ProxyBridge_Stop() can wait for all of them. A thread still running inside the DLL when the DLL
-// is unloaded (the service reloads the engine for every GUI connection) crashes the process.
+#define PROXY_CONNECT_TIMEOUT_MS 5000
+#define PROXY_HANDSHAKE_TIMEOUT_MS 10000
+
+// 记录连接线程直到退出，停止引擎时可以等待仍在协商的连接。
 DWORD WINAPI connection_handler(LPVOID arg)
 {
     DWORD r = connection_handler_impl(arg);
@@ -631,7 +632,7 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     if (proxy == NULL || proxy->host[0] == '\0' || proxy->port == 0)
     {
         log_message("[RELAY] No proxy config (id=%u) - dropping connection", proxy_config_id);
-        closesocket(client_sock);
+        reset_close(client_sock);
         return 1;
     }
 
@@ -639,7 +640,8 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     UINT32 proxy_ip = proxy->resolved_ip ? proxy->resolved_ip : resolve_hostname(proxy->host);
     if (proxy_ip == 0)
     {
-        closesocket(client_sock);
+        log_message("[RELAY] stage=resolve_proxy app_pid=%lu proxy_id=%u", meta.pid, proxy_config_id);
+        reset_close(client_sock);
         return 1;
     }
 
@@ -647,7 +649,7 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     if (socks_sock == INVALID_SOCKET)
     {
         log_message("Socket creation failed (%d)", WSAGetLastError());
-        closesocket(client_sock);
+        reset_close(client_sock);
         return 0;
     }
 
@@ -659,30 +661,33 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     // loss.  4 MB gives plenty of headroom even at high bitrates / high RTT.
     LONG ar = g_active_relays;   // socket buffers shrink as the number of live relays grows
     int sockbuf = ar < 1024 ? 4194304 : 1048576;
-    configure_tcp_socket(socks_sock, sockbuf, 30000);  // 4 MB – proxy connection
-    configure_tcp_socket(client_sock, sockbuf, 30000); // 4 MB – app connection
+    configure_tcp_socket(socks_sock, sockbuf, 0);
+    configure_tcp_socket(client_sock, sockbuf, 0);
 
     memset(&socks_addr, 0, sizeof(socks_addr));
     socks_addr.sin_family = AF_INET;
     socks_addr.sin_addr.s_addr = proxy_ip;
     socks_addr.sin_port = htons(proxy->port);
 
-    if (connect(socks_sock, (struct sockaddr *)&socks_addr, sizeof(socks_addr)) == SOCKET_ERROR)
+    char target[INET6_ADDRSTRLEN] = "?";
+    inet_ntop(is_ipv6 ? AF_INET6 : AF_INET, meta.dest, target, sizeof(target));
+    ULONGLONG started = GetTickCount64();
+    if (connect_with_timeout(socks_sock, (struct sockaddr *)&socks_addr, sizeof(socks_addr), PROXY_CONNECT_TIMEOUT_MS) == SOCKET_ERROR)
     {
         int error = WSAGetLastError();
-        char target[INET6_ADDRSTRLEN] = "?", upstream[INET_ADDRSTRLEN] = "?";
-        inet_ntop(is_ipv6 ? AF_INET6 : AF_INET, meta.dest, target, sizeof(target));
-        inet_ntop(AF_INET, &proxy_ip, upstream, sizeof(upstream));
-        log_message("[RELAY] Failed to connect to proxy %s:%u (IP %s, Winsock error %d, app_pid=%lu, rule_id=%u, proxy_id=%u, dst=[%s]:%u)",
-                    proxy->host, proxy->port, upstream, error, meta.pid, meta.rule_id, proxy->config_id, target, dest_port);
-        closesocket(client_sock);
+        log_message("[RELAY] stage=proxy_connect ms=%llu error=%d app_pid=%lu rule_id=%u proxy_id=%u dst=[%s]:%u",
+                    GetTickCount64() - started, error, meta.pid, meta.rule_id, proxy_config_id, target, dest_port);
+        reset_close(client_sock);
         closesocket(socks_sock);
         return 0;
     }
 
+    ULONGLONG connected = GetTickCount64();
+    const char *stage = proxy->type == PROXY_TYPE_SOCKS5 ? "socks5_connect" : "http_connect";
+    int rc = -1;
+    proxy_handshake_begin(PROXY_HANDSHAKE_TIMEOUT_MS);
     if (proxy->type == PROXY_TYPE_SOCKS5)
     {
-        int rc;
         char cached_domain[256];
         // Per-config: only hand the hostname to the proxy (socks5h) when this config
         // opts in; otherwise send the locally-resolved IP (socks5).
@@ -700,32 +705,30 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
             else
                 rc = socks5_connect(socks_sock, dest_ip, dest_port, proxy);
         }
-        if (rc != 0)
-        {
-            reset_close(client_sock);
-            closesocket(socks_sock);
-            return 0;
-        }
     }
     else if (proxy->type == PROXY_TYPE_HTTP)
     {
-        int rc = is_ipv6
+        rc = is_ipv6
             ? http_connect_v6(socks_sock, dest_ip6, dest_port, proxy)
             : http_connect(socks_sock, dest_ip, dest_port, proxy);
-        if (rc != 0)
-        {
-            reset_close(client_sock);
-            closesocket(socks_sock);
-            return 0;
-        }
+    }
+    int error = rc ? WSAGetLastError() : 0;
+    proxy_handshake_end();
+    ULONGLONG handshake_ms = GetTickCount64() - connected;
+    if (rc || g_log_every_connection || connected - started >= 500 || handshake_ms >= 1000)
+        log_message("[RELAY] stage=%s connect_ms=%llu handshake_ms=%llu result=%d error=%d app_pid=%lu rule_id=%u proxy_id=%u dst=[%s]:%u",
+                    stage, connected - started, handshake_ms, rc, error, meta.pid, meta.rule_id, proxy_config_id, target, dest_port);
+    if (rc || !running)
+    {
+        reset_close(client_sock);
+        closesocket(socks_sock);
+        return 0;
     }
 
     // Disable timeout for data transfer phase
     DWORD zero_timeout = 0;
     setsockopt(socks_sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&zero_timeout, sizeof(zero_timeout));
     setsockopt(socks_sock, SOL_SOCKET, SO_SNDTIMEO, (char*)&zero_timeout, sizeof(zero_timeout));
-    setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&zero_timeout, sizeof(zero_timeout));
-    setsockopt(client_sock, SOL_SOCKET, SO_SNDTIMEO, (char*)&zero_timeout, sizeof(zero_timeout));
 
     // Enable and configure customized TCP keep-alives
     struct tcp_keepalive keepalive_settings;
@@ -752,6 +755,7 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
 
     transfer_config->from_socket = client_sock;
     transfer_config->to_socket = socks_sock;
+    transfer_config->meta = meta;
 
     // both transfer in current thread
     transfer_handler((LPVOID)transfer_config);
@@ -759,6 +763,17 @@ static DWORD WINAPI connection_handler_impl(LPVOID arg)
     // Sockets already closed in transfer_handler!
 
     return 0;
+}
+
+static void relay_log_disconnect(const FLOW_META *meta, ULONGLONG started, BOOL from_app,
+                                 BOOL sending, DWORD error)
+{
+    if (!error && !g_traffic_logging_enabled) return;
+    char target[INET6_ADDRSTRLEN] = "?";
+    inet_ntop(meta->v6 ? AF_INET6 : AF_INET, meta->dest, target, sizeof(target));
+    log_message("[RELAY] stage=disconnect side=%s op=%s error=%lu age_ms=%llu app_pid=%lu rule_id=%u proxy_id=%u dst=[%s]:%u",
+                from_app ? "app" : "proxy", sending ? "send" : "recv", error,
+                GetTickCount64() - started, meta->pid, meta->rule_id, meta->proxy_id, target, meta->port);
 }
 
 // One-directional relay: reads from `from` and writes to `to`.
@@ -778,6 +793,8 @@ DWORD WINAPI one_way_relay(LPVOID arg)
     free(cfg);
 
     char *buf = (char *)malloc(131072);  // 128 KB per-direction buffer
+    DWORD error = WSAENOBUFS;
+    BOOL sending = FALSE;
     if (buf)
     {
         int len;
@@ -785,17 +802,21 @@ DWORD WINAPI one_way_relay(LPVOID arg)
         {
             int written;
             int result = send_all(to, buf, len, &written);
+            if (result == SOCKET_ERROR) { error = WSAGetLastError(); sending = TRUE; }
             if (written) InterlockedExchangeAdd64(total, written);
-            if (result == SOCKET_ERROR) break;
+            if (sending) break;
         }
+        if (!sending) error = len == SOCKET_ERROR ? WSAGetLastError() : 0;
         free(buf);
     }
 
-    // Signal the sibling relay to stop by shutting down both sockets.
-    // shutdown() is safe to call from any thread; it just drains/resets the
-    // socket without closing the handle, so the other thread's recv() returns 0.
-    shutdown(pair->sock_client, SD_BOTH);
-    shutdown(pair->sock_proxy,  SD_BOTH);
+    if (InterlockedCompareExchange(&pair->closing, 1, 0) == 0)
+    {
+        shutdown(pair->sock_client, SD_BOTH);
+        shutdown(pair->sock_proxy, SD_BOTH);
+        relay_log_disconnect(&pair->meta, pair->started, (sending ? to : from) == pair->sock_client,
+                             sending, error);
+    }
 
     // Last thread out closes and frees everything.
     if (InterlockedDecrement(&pair->refs) == 0)
@@ -817,11 +838,10 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     TRANSFER_CONFIG *config = (TRANSFER_CONFIG *)arg;
     SOCKET sock_client = config->from_socket;
     SOCKET sock_proxy  = config->to_socket;
-    free(config);
-
     RELAY_PAIR *pair = (RELAY_PAIR *)malloc(sizeof(RELAY_PAIR));
     if (!pair)
     {
+        free(config);
         closesocket(sock_client);
         closesocket(sock_proxy);
         return 1;
@@ -829,6 +849,10 @@ DWORD WINAPI transfer_handler(LPVOID arg)
     pair->sock_client = sock_client;
     pair->sock_proxy  = sock_proxy;
     pair->refs        = 2;
+    pair->closing     = 0;
+    pair->started     = GetTickCount64();
+    pair->meta        = config->meta;
+    free(config);
 
     // Upload: client → proxy  (dedicated thread - may block on slow proxy send)
     ONE_WAY_CONFIG *up = (ONE_WAY_CONFIG *)malloc(sizeof(ONE_WAY_CONFIG));
@@ -945,7 +969,7 @@ static void relay_buf_put(char *b)
     free(b);
 }
 
-static void relay_abort(RELAY_CONN *rc)
+static BOOL relay_abort(RELAY_CONN *rc)
 {
     if (InterlockedCompareExchange(&rc->closing, 1, 0) == 0)
     {
@@ -953,7 +977,9 @@ static void relay_abort(RELAY_CONN *rc)
         shutdown(rc->s[1], SD_BOTH);
         CancelIoEx((HANDLE)rc->s[0], NULL);      // completes the sibling's pending recv/send with an error
         CancelIoEx((HANDLE)rc->s[1], NULL);
+        return TRUE;
     }
+    return FALSE;
 }
 
 static void relay_release(RELAY_CONN *rc)
@@ -971,10 +997,14 @@ static void relay_release(RELAY_CONN *rc)
     InterlockedDecrement(&g_active_relays);
 }
 
-static void relay_dir_end(RELAY_DIR *d)
+static void relay_dir_end(RELAY_DIR *d, DWORD error)
 {
     RELAY_CONN *rc = d->rc;
-    relay_abort(rc);
+    if (relay_abort(rc))
+    {
+        BOOL sending = d->state == RS_SEND;
+        relay_log_disconnect(&rc->meta, rc->start, (sending ? d->dst : d->src) == rc->s[0], sending, error);
+    }
     relay_release(rc);
 }
 
@@ -996,7 +1026,12 @@ static BOOL relay_post_wait(RELAY_DIR *d)
 // Data is (or was) available: read it into the direction's buffer.
 static BOOL relay_post_read(RELAY_DIR *d)
 {
-    if (d->buf == NULL && (d->buf = relay_buf_get()) == NULL) return FALSE;
+    if (d->buf == NULL && (d->buf = relay_buf_get()) == NULL)
+    {
+        d->state = RS_READ;
+        WSASetLastError(WSAENOBUFS);
+        return FALSE;
+    }
     WSABUF wb; wb.len = RELAY_BUF_SIZE; wb.buf = d->buf;
     DWORD flags = 0;
     ZeroMemory(&d->ov, sizeof(d->ov));
@@ -1023,7 +1058,7 @@ static DWORD WINAPI relay_worker(LPVOID arg)
         BOOL ok = GetQueuedCompletionStatus(g_iocp, &n, &key, &ov, INFINITE);
         if (ov == NULL) break;                         // exit signal (or the port itself failed)
         RELAY_DIR *d = (RELAY_DIR *)ov;
-        if (!ok) { relay_dir_end(d); continue; }       // error / aborted
+        if (!ok) { relay_dir_end(d, GetLastError()); continue; }
         BOOL posted = TRUE;
         switch (d->state)
         {
@@ -1031,12 +1066,12 @@ static DWORD WINAPI relay_worker(LPVOID arg)
             posted = relay_post_read(d);
             break;
         case RS_READ:
-            if (n == 0) { relay_dir_end(d); continue; }   // EOF
+            if (n == 0) { relay_dir_end(d, 0); continue; }
             d->len = n; d->off = 0;
             posted = relay_post_send(d);
             break;
         default:                                       // RS_SEND
-            if (n == 0) { relay_dir_end(d); continue; }
+            if (n == 0) { relay_dir_end(d, WSAECONNRESET); continue; }
             InterlockedExchangeAdd64(&d->bytes, (LONG64)n);
             InterlockedExchangeAdd64(d == &d->rc->dir[0] ? &g_trafficSent : &g_trafficReceived, (LONG64)n);
             d->off += n;
@@ -1045,7 +1080,7 @@ static DWORD WINAPI relay_worker(LPVOID arg)
             else posted = relay_post_read(d);                                    // streaming: keep it
             break;
         }
-        if (!posted) relay_dir_end(d);
+        if (!posted) relay_dir_end(d, WSAGetLastError());
     }
     return 0;
 }
@@ -1118,8 +1153,8 @@ BOOL relay_start(SOCKET client, SOCKET proxy, const FLOW_META *meta)
     InterlockedIncrement(&g_active_relays);
 
     // Both directions start idle (no buffers); the first byte or close wakes them.
-    if (!relay_post_wait(&rc->dir[0])) relay_dir_end(&rc->dir[0]);
-    if (!relay_post_wait(&rc->dir[1])) relay_dir_end(&rc->dir[1]);
+    if (!relay_post_wait(&rc->dir[0])) relay_dir_end(&rc->dir[0], WSAGetLastError());
+    if (!relay_post_wait(&rc->dir[1])) relay_dir_end(&rc->dir[1], WSAGetLastError());
     return TRUE;
 }
 

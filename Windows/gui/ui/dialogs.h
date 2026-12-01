@@ -341,10 +341,11 @@ INT_PTR CALLBACK ServersDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             PBConfig c = g_profile.cfg[sel];
             if (DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_SERVER), dlg, ServerEditDlgProc, (LPARAM)&c) == 1)
             {
-                g_profile.cfg[sel] = c;
                 char h[256], u[256], p[256]; W2Ux(c.host, h, sizeof(h)); W2Ux(c.user, u, sizeof(u)); W2Ux(c.pass, p, sizeof(p));
-                g_api.EditProxyConfig(c.nativeId, (_wcsicmp(c.type, L"HTTP") == 0) ? PB_PROXY_HTTP : PB_PROXY_SOCKS5,
-                                      h, (unsigned short)_wtoi(c.port), u, p, c.sendDomain ? TRUE : FALSE);
+                if (c.nativeId && !g_api.EditProxyConfig(c.nativeId, (_wcsicmp(c.type, L"HTTP") == 0) ? PB_PROXY_HTTP : PB_PROXY_SOCKS5,
+                                                         h, (unsigned short)_wtoi(c.port), u, p, c.sendDomain ? TRUE : FALSE))
+                    return TRUE;
+                g_profile.cfg[sel] = c;
                 SaveActive(); RefreshServerList(lv);
                 ListView_SetItemState(lv, sel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
             }
@@ -362,7 +363,8 @@ INT_PTR CALLBACK ServersDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         {
             int sel = ListView_GetNextItem(lv, -1, LVNI_SELECTED);
             if (sel < 0 || sel >= g_profile.cfgCount) return TRUE;
-            g_api.DeleteProxyConfig(g_profile.cfg[sel].nativeId);
+            UINT32 id = g_profile.cfg[sel].nativeId;
+            if (id && !g_api.DeleteProxyConfig(id)) return TRUE;
             for (int i = sel; i < g_profile.cfgCount - 1; i++) g_profile.cfg[i] = g_profile.cfg[i + 1];
             g_profile.cfgCount--;
             SaveActive(); RefreshServerList(lv);
@@ -1058,11 +1060,9 @@ INT_PTR CALLBACK RuleEditDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 static void SwapRules(HWND lv, int a, int b)
 {
     if (a < 0 || b < 0 || a >= g_profile.ruleCount || b >= g_profile.ruleCount) return;
+    UINT32 id = g_profile.rule[a].nativeId;
+    if (id && !g_api.MoveRuleToPosition(id, (UINT32)(b + 1))) return;
     PBRule t = g_profile.rule[a]; g_profile.rule[a] = g_profile.rule[b]; g_profile.rule[b] = t;
-    // Reorder inside the engine without recreating rules - the rule keeps its native id.
-    // MoveRuleToPosition takes a 1-based position; the moved rule now sits at array index b.
-    if (g_profile.rule[b].nativeId)
-        g_api.MoveRuleToPosition(g_profile.rule[b].nativeId, (UINT32)(b + 1));
     SaveActive();
     RefreshRulesList(lv);
     SelectRuleIndex(lv, b);
@@ -1115,8 +1115,12 @@ INT_PTR CALLBACK RulesDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
                 PBRule* r = &g_profile.rule[ri];
                 if ((BOOL)r->enabled != checked)
                 {
+                    if (r->nativeId && !(checked ? g_api.EnableRule(r->nativeId) : g_api.DisableRule(r->nativeId)))
+                    {
+                        ListView_SetCheckState(lv, nlv->iItem, r->enabled != 0);
+                        return TRUE;
+                    }
                     r->enabled = checked ? 1 : 0;
-                    if (r->enabled) g_api.EnableRule(r->nativeId); else g_api.DisableRule(r->nativeId);
                     SaveActive();
                 }
             }
@@ -1180,8 +1184,8 @@ INT_PTR CALLBACK RulesDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
             PBRule r = g_profile.rule[sel];            // keeps nativeId - edited in place
             if (DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_RULE), dlg, RuleEditDlgProc, (LPARAM)&r) == 1)
             {
+                if (!EngineEditRule(&r)) return TRUE;
                 g_profile.rule[sel] = r;
-                EngineEditRule(&r);
                 SaveActive(); RefreshRulesList(lv);
                 SelectRuleIndex(lv, sel);              // stays unselected if the edit made it stop matching the search
             }
@@ -1190,7 +1194,8 @@ INT_PTR CALLBACK RulesDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         case IDC_RL_REMOVE:
         {
             if (sel < 0 || sel >= g_profile.ruleCount) return TRUE;
-            if (g_profile.rule[sel].nativeId) g_api.DeleteRule(g_profile.rule[sel].nativeId);
+            UINT32 id = g_profile.rule[sel].nativeId;
+            if (id && !g_api.DeleteRule(id)) return TRUE;
             for (int i = sel; i < g_profile.ruleCount - 1; i++) g_profile.rule[i] = g_profile.rule[i + 1];
             g_profile.ruleCount--;
             SaveActive(); RefreshRulesList(lv);

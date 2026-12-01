@@ -244,8 +244,9 @@ TCP connection** and **every new UDP flow** instead (a UDP flow is one local por
 logged again only after 30 seconds of silence, so busy or blocked UDP senders do not flood the log). The setting is
 saved per profile. It only changes what is listed: rules are applied to the same connections either way.
 
-**Log files.** The Windows engine writes two UTF-8 logs under `%LOCALAPPDATA%\ProxyBridge\logs` for the account
-running the engine. In service mode this is the LocalSystem profile's `AppData\Local\ProxyBridge\logs` directory.
+**Log files.** The Windows service writes UTF-8 logs to `%ProgramData%\ProxyBridgeLogs`. Accounts authorized
+to use the service can read these files. On startup the service copies recent runtime logs from its previous
+LocalSystem profile directory. Portable mode and the CLI use `%LOCALAPPDATA%\ProxyBridge\logs`.
 `connections-YYYYMMDD-HH.log` records TCP/UDP routing decisions with process, endpoints, rule and proxy details.
 It follows the profile's connection logging and **Log Every Connection** settings. `runtime-YYYYMMDD-HH.log`
 records engine activity and errors with timestamps and process/thread IDs. Files rotate hourly in UTC. The engine

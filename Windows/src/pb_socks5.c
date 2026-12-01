@@ -91,8 +91,8 @@ int socks5_connect_domain(SOCKET s, const char *hostname, UINT16 dest_port, cons
     BOOL use_auth = (cfg != NULL && cfg->username[0] != '\0');
 
     buf[0] = SOCKS5_VERSION;
-    if (use_auth) { buf[1] = 0x02; buf[2] = SOCKS5_AUTH_NONE; buf[3] = 0x02; if (send(s, (char*)buf, 4, 0) != 4) return -1; }
-    else          { buf[1] = 0x01; buf[2] = SOCKS5_AUTH_NONE;                 if (send(s, (char*)buf, 3, 0) != 3) return -1; }
+    if (use_auth) { buf[1] = 0x02; buf[2] = SOCKS5_AUTH_NONE; buf[3] = 0x02; if (proxy_handshake_send(s, (char*)buf, 4) != 4) return -1; }
+    else          { buf[1] = 0x01; buf[2] = SOCKS5_AUTH_NONE;                 if (proxy_handshake_send(s, (char*)buf, 3) != 3) return -1; }
 
     len = recv_n(s, (char*)buf, 2);
     if (len != 2 || buf[0] != SOCKS5_VERSION) return -1;
@@ -107,7 +107,7 @@ int socks5_connect_domain(SOCKET s, const char *hostname, UINT16 dest_port, cons
         memcpy(&buf[2], cfg->username, user_len);
         buf[2 + user_len] = (unsigned char)pass_len;
         memcpy(&buf[3 + user_len], cfg->password, pass_len);
-        if (send(s, (char*)buf, (int)(3 + user_len + pass_len), 0) != (int)(3 + user_len + pass_len)) return -1;
+        if (proxy_handshake_send(s, (char*)buf, (int)(3 + user_len + pass_len)) != (int)(3 + user_len + pass_len)) return -1;
         len = recv_n(s, (char*)buf, 2);
         if (len != 2 || buf[0] != 0x01 || buf[1] != 0x00) return -1;
     }
@@ -127,7 +127,7 @@ int socks5_connect_domain(SOCKET s, const char *hostname, UINT16 dest_port, cons
     buf[6 + hlen] = (dest_port >> 0) & 0xFF;
     int req_len = (int)(7 + hlen);
 
-    if (send(s, (char*)buf, req_len, 0) != req_len) return -1;
+    if (proxy_handshake_send(s, (char*)buf, req_len) != req_len) return -1;
 
     int reply;
     if (socks5_read_connect_reply(s, &reply) != 0)
@@ -150,7 +150,7 @@ int socks5_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFI
         buf[1] = 0x02;  // Number of methods
         buf[2] = SOCKS5_AUTH_NONE;
         buf[3] = 0x02;  // Username/password auth
-        if (send(s, (char*)buf, 4, 0) != 4)
+        if (proxy_handshake_send(s, (char*)buf, 4) != 4)
         {
             log_message("SOCKS5: Failed to send auth methods");
             return -1;
@@ -160,7 +160,7 @@ int socks5_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFI
     {
         buf[1] = 0x01;  // Number of methods
         buf[2] = SOCKS5_AUTH_NONE;
-        if (send(s, (char*)buf, 3, 0) != 3)
+        if (proxy_handshake_send(s, (char*)buf, 3) != 3)
         {
             log_message("SOCKS5: Failed to send auth methods");
             return -1;
@@ -198,7 +198,7 @@ int socks5_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFI
         buf[2 + user_len] = (unsigned char)pass_len;
         memcpy(&buf[3 + user_len], cfg->password, pass_len);
 
-        if (send(s, (char*)buf, 3 + user_len + pass_len, 0) != (int)(3 + user_len + pass_len))
+        if (proxy_handshake_send(s, (char*)buf, 3 + user_len + pass_len) != (int)(3 + user_len + pass_len))
         {
             log_message("SOCKS5: Failed to send credentials");
             return -1;
@@ -229,7 +229,7 @@ int socks5_connect(SOCKET s, UINT32 dest_ip, UINT16 dest_port, const PROXY_CONFI
     buf[8] = (dest_port >> 8) & 0xFF;
     buf[9] = (dest_port >> 0) & 0xFF;
 
-    if (send(s, (char*)buf, 10, 0) != 10)
+    if (proxy_handshake_send(s, (char*)buf, 10) != 10)
     {
         log_message("SOCKS5: Failed to send CONNECT");
         return -1;
@@ -254,8 +254,8 @@ int socks5_connect_v6(SOCKET s, const UINT8 dest_ip6[16], UINT16 dest_port, cons
     BOOL use_auth = (cfg != NULL && cfg->username[0] != '\0');
 
     buf[0] = SOCKS5_VERSION;
-    if (use_auth) { buf[1] = 0x02; buf[2] = SOCKS5_AUTH_NONE; buf[3] = 0x02; if (send(s, (char*)buf, 4, 0) != 4) return -1; }
-    else          { buf[1] = 0x01; buf[2] = SOCKS5_AUTH_NONE;                 if (send(s, (char*)buf, 3, 0) != 3) return -1; }
+    if (use_auth) { buf[1] = 0x02; buf[2] = SOCKS5_AUTH_NONE; buf[3] = 0x02; if (proxy_handshake_send(s, (char*)buf, 4) != 4) return -1; }
+    else          { buf[1] = 0x01; buf[2] = SOCKS5_AUTH_NONE;                 if (proxy_handshake_send(s, (char*)buf, 3) != 3) return -1; }
 
     len = recv_n(s, (char*)buf, 2);
     if (len != 2 || buf[0] != SOCKS5_VERSION) return -1;
@@ -270,7 +270,7 @@ int socks5_connect_v6(SOCKET s, const UINT8 dest_ip6[16], UINT16 dest_port, cons
         memcpy(&buf[2], cfg->username, ul);
         buf[2 + ul] = (unsigned char)pl;
         memcpy(&buf[3 + ul], cfg->password, pl);
-        if (send(s, (char*)buf, (int)(3 + ul + pl), 0) != (int)(3 + ul + pl)) return -1;
+        if (proxy_handshake_send(s, (char*)buf, (int)(3 + ul + pl)) != (int)(3 + ul + pl)) return -1;
         len = recv_n(s, (char*)buf, 2);
         if (len != 2 || buf[0] != 0x01 || buf[1] != 0x00) return -1;
     }
@@ -284,7 +284,7 @@ int socks5_connect_v6(SOCKET s, const UINT8 dest_ip6[16], UINT16 dest_port, cons
     buf[20] = (dest_port >> 8) & 0xFF;
     buf[21] = (dest_port >> 0) & 0xFF;
 
-    if (send(s, (char*)buf, 22, 0) != 22) return -1;
+    if (proxy_handshake_send(s, (char*)buf, 22) != 22) return -1;
 
     // The proxy may reply with any BND.ADDR type (often IPv4 0.0.0.0), not necessarily
     // IPv6 - so parse the reply by ATYP instead of demanding a fixed 22-byte response.

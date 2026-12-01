@@ -136,9 +136,12 @@ typedef struct {
     UINT32 rule_id;
 } CONNECTION_CONFIG;
 
+typedef struct { DWORD pid; UINT32 proxy_id; UINT32 rule_id; UINT16 port; BOOL v6; UINT8 dest[16]; } FLOW_META;
+
 typedef struct {
     SOCKET from_socket;
     SOCKET to_socket;
+    FLOW_META meta;
 } TRANSFER_CONFIG;
 
 // Two-thread bidirectional relay: each direction runs in its own thread so
@@ -147,6 +150,9 @@ typedef struct {
     SOCKET sock_client;   // app-side socket
     SOCKET sock_proxy;    // proxy-side socket
     volatile LONG refs;   // ref-count; last thread out closes both sockets
+    volatile LONG closing;
+    ULONGLONG started;
+    FLOW_META meta;
 } RELAY_PAIR;
 
 typedef struct {
@@ -260,7 +266,10 @@ static __forceinline void port_clear(UINT16 p)
 
 // ---- pb_util.c ----
 void log_message(const char *msg, ...);
-void log_connection_file(const char *msg, ...);
+void log_connection_event(const char *process, DWORD pid, const char *ip, UINT16 port,
+                          const char *info, const char *file_msg);
+BOOL log_worker_start(void);
+void log_worker_stop(void);
 void log_files_cleanup(void);
 void log_files_close(void);
 const char* extract_filename(const char* path);
@@ -269,6 +278,10 @@ void format_ip_address(UINT32 ip, char *buffer, size_t size);
 BOOL parse_token_list(const char *list, const char *delimiters, token_match_func match_func, const void *match_data);
 void configure_tcp_socket(SOCKET sock, int bufsize, DWORD timeout);
 int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms);
+void proxy_handshake_begin(DWORD timeout_ms);
+void proxy_handshake_end(void);
+int proxy_handshake_send(SOCKET s, const char *buf, int len);
+int proxy_handshake_recv(SOCKET s, char *buf, int len);
 void configure_udp_socket(SOCKET sock, int bufsize, DWORD timeout);
 int send_all(SOCKET sock, const char *buf, int len, int *written);
 int recv_n(SOCKET s, char *buf, int n);
@@ -416,7 +429,6 @@ DWORD WINAPI transfer_handler(LPVOID arg);
 BOOL relay_pool_start(void);                       // IOCP relay pool (pb_relay.c)
 void relay_pool_stop(void);
 // What the live connections view shows about a relayed TCP connection (copied into the relay record).
-typedef struct { DWORD pid; UINT32 proxy_id; UINT32 rule_id; UINT16 port; BOOL v6; UINT8 dest[16]; } FLOW_META;
 BOOL relay_start(SOCKET client, SOCKET proxy, const FLOW_META *meta);
 UINT32 relay_flows_snapshot(PB_FLOW *out, UINT32 max);   // live proxied TCP connections, newest first; raw fields only
 extern volatile LONG g_active_relays;

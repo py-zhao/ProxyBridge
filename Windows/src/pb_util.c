@@ -20,6 +20,7 @@ static LogFile g_runtime_file = { L"runtime-", INVALID_HANDLE_VALUE, 0 };
 static LogFile g_connection_file = { L"connections-", INVALID_HANDLE_VALUE, 0 };
 static SRWLOCK g_log_lock = SRWLOCK_INIT;
 static wchar_t g_log_dir[MAX_PATH];
+static wchar_t g_log_service_dir[MAX_PATH];
 static ULONGLONG g_log_hour, g_log_cleanup_hour;
 
 static ULONGLONG log_hour_now(SYSTEMTIME *time)
@@ -36,6 +37,8 @@ static ULONGLONG log_hour_now(SYSTEMTIME *time)
 static BOOL ensure_log_dir(void)
 {
     if (g_log_dir[0]) return TRUE;
+    if (g_log_service_dir[0])
+        return wcscpy_s(g_log_dir, ARRAYSIZE(g_log_dir), g_log_service_dir) == 0;
     wchar_t root[MAX_PATH], app[MAX_PATH];
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, NULL, SHGFP_TYPE_CURRENT, root)) ||
         swprintf(app, MAX_PATH, L"%ls\\ProxyBridge", root) < 0 ||
@@ -53,6 +56,17 @@ void log_files_close(void)
     if (g_connection_file.file != INVALID_HANDLE_VALUE) CloseHandle(g_connection_file.file);
     g_runtime_file.file = g_connection_file.file = INVALID_HANDLE_VALUE;
     g_runtime_file.retry_at = g_connection_file.retry_at = 0;
+}
+
+PROXYBRIDGE_API void ProxyBridge_SetLogDirectory(const wchar_t *directory)
+{
+    if (directory && wcslen(directory) >= ARRAYSIZE(g_log_service_dir)) return;
+    AcquireSRWLockExclusive(&g_log_lock);
+    log_files_close();
+    g_log_dir[0] = 0;
+    g_log_cleanup_hour = 0;
+    wcscpy_s(g_log_service_dir, ARRAYSIZE(g_log_service_dir), directory ? directory : L"");
+    ReleaseSRWLockExclusive(&g_log_lock);
 }
 
 static void log_rotate(ULONGLONG hour)
@@ -106,12 +120,16 @@ void log_files_cleanup(void)
     ReleaseSRWLockExclusive(&g_log_lock);
 }
 
-static void log_file_write(LogFile *log, const char *message)
+static void log_file_write(LogFile *log, const char *message, ULONGLONG timestamp, DWORD tid)
 {
     DWORD last_error = GetLastError();
     AcquireSRWLockExclusive(&g_log_lock);
     SYSTEMTIME time;
-    log_rotate(log_hour_now(&time));
+    ULARGE_INTEGER utc;
+    utc.QuadPart = timestamp;
+    FILETIME ft = { utc.LowPart, utc.HighPart };
+    FileTimeToSystemTime(&ft, &time);
+    log_rotate(timestamp / LOG_HOUR_TICKS);
     ULONGLONG ticks = GetTickCount64();
     if (log->file == INVALID_HANDLE_VALUE && ticks >= log->retry_at)
     {
@@ -131,7 +149,7 @@ static void log_file_write(LogFile *log, const char *message)
         char line[LOG_BUFFER_SIZE + 128];
         int prefix = snprintf(line, sizeof(line), "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ [pid=%lu tid=%lu] ",
                               time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond,
-                              time.wMilliseconds, g_current_process_id, GetCurrentThreadId());
+                              time.wMilliseconds, g_current_process_id, tid);
         char *p = line + prefix;
         for (; *message && p < line + sizeof(line) - 2; message++)
             *p++ = (*message == '\r' || *message == '\n' || *message == '\t') ? ' ' : *message;
@@ -149,26 +167,166 @@ static void log_file_write(LogFile *log, const char *message)
     SetLastError(last_error);
 }
 
-void log_connection_file(const char *msg, ...)
+#define LOG_QUEUE_CAPACITY 1024
+typedef struct {
+    char message[LOG_BUFFER_SIZE];
+    char process[MAX_PROCESS_NAME], ip[INET6_ADDRSTRLEN], info[320];
+    DWORD pid, tid;
+    UINT16 port;
+    ULONGLONG timestamp;
+} LogEntry;
+
+static SRWLOCK g_log_queue_lock = SRWLOCK_INIT;
+static HANDLE g_log_ready, g_log_thread;
+static BOOL g_log_stopping;
+static UINT32 g_log_head, g_log_count;
+static ULONGLONG g_log_dropped;
+static LogEntry g_log_queue[LOG_QUEUE_CAPACITY];
+
+static void log_deliver(const LogEntry *entry)
 {
-    char buffer[LOG_BUFFER_SIZE];
-    va_list args;
-    va_start(args, msg);
-    vsnprintf(buffer, sizeof(buffer), msg, args);
-    va_end(args);
-    log_file_write(&g_connection_file, buffer);
+    if (entry->pid)
+    {
+        if (entry->message[0])
+            log_file_write(&g_connection_file, entry->message, entry->timestamp, entry->tid);
+        ConnectionCallback callback = g_connection_callback;
+        if (callback && entry->process[0])
+            callback(entry->process, entry->pid, entry->ip, entry->port, entry->info);
+    }
+    else
+    {
+        log_file_write(&g_runtime_file, entry->message, entry->timestamp, entry->tid);
+        LogCallback callback = g_log_callback;
+        if (callback) callback(entry->message);
+    }
+}
+
+static void log_stamp(LogEntry *entry)
+{
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    entry->timestamp = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    entry->tid = GetCurrentThreadId();
+}
+
+static void log_submit(LogEntry *entry)
+{
+    DWORD error = GetLastError();
+    log_stamp(entry);
+    // 持锁只入队，文件和界面回调都由日志线程处理。
+    AcquireSRWLockExclusive(&g_log_queue_lock);
+    BOOL async = g_log_ready != NULL;
+    if (async)
+    {
+        if (g_log_count == LOG_QUEUE_CAPACITY || g_log_stopping) g_log_dropped++;
+        else
+        {
+            g_log_queue[(g_log_head + g_log_count) % LOG_QUEUE_CAPACITY] = *entry;
+            if (g_log_count++ == 0) SetEvent(g_log_ready);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_log_queue_lock);
+    if (!async) log_deliver(entry);
+    SetLastError(error);
+}
+
+static DWORD WINAPI log_worker(LPVOID arg)
+{
+    HANDLE ready = (HANDLE)arg;
+    ULONGLONG last_report = 0;
+    for (;;)
+    {
+        LogEntry entry;
+        AcquireSRWLockExclusive(&g_log_queue_lock);
+        BOOL has_entry = g_log_count != 0;
+        BOOL stop = g_log_stopping;
+        if (has_entry)
+        {
+            entry = g_log_queue[g_log_head];
+            g_log_head = (g_log_head + 1) % LOG_QUEUE_CAPACITY;
+            g_log_count--;
+        }
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG dropped = 0;
+        if (g_log_dropped && (!has_entry || now - last_report >= 1000))
+        {
+            dropped = g_log_dropped;
+            g_log_dropped = 0;
+            last_report = now;
+        }
+        ReleaseSRWLockExclusive(&g_log_queue_lock);
+        if (has_entry) log_deliver(&entry);
+        if (dropped)
+        {
+            entry.pid = 0;
+            snprintf(entry.message, sizeof(entry.message), "[LOG] queue full, dropped=%llu", dropped);
+            log_stamp(&entry);
+            log_deliver(&entry);
+        }
+        if (!has_entry)
+        {
+            if (stop) break;
+            WaitForSingleObject(ready, INFINITE);
+        }
+    }
+    return 0;
+}
+
+BOOL log_worker_start(void)
+{
+    HANDLE ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!ready) return FALSE;
+    AcquireSRWLockExclusive(&g_log_queue_lock);
+    g_log_stopping = FALSE;
+    g_log_dropped = 0;
+    g_log_thread = CreateThread(NULL, 0, log_worker, ready, 0, NULL);
+    if (g_log_thread) g_log_ready = ready;
+    ReleaseSRWLockExclusive(&g_log_queue_lock);
+    if (!g_log_thread) CloseHandle(ready);
+    return g_log_thread != NULL;
+}
+
+void log_worker_stop(void)
+{
+    if (!g_log_thread) return;
+    AcquireSRWLockExclusive(&g_log_queue_lock);
+    g_log_stopping = TRUE;
+    SetEvent(g_log_ready);
+    ReleaseSRWLockExclusive(&g_log_queue_lock);
+    WaitForSingleObject(g_log_thread, INFINITE);
+    AcquireSRWLockExclusive(&g_log_queue_lock);
+    CloseHandle(g_log_thread);
+    CloseHandle(g_log_ready);
+    g_log_thread = g_log_ready = NULL;
+    ReleaseSRWLockExclusive(&g_log_queue_lock);
+}
+
+void log_connection_event(const char *process, DWORD pid, const char *ip, UINT16 port,
+                          const char *info, const char *file_msg)
+{
+    LogEntry entry = {0};
+    entry.pid = pid;
+    entry.port = port;
+    if (process)
+    {
+        strcpy_s(entry.process, sizeof(entry.process), process);
+        strcpy_s(entry.ip, sizeof(entry.ip), ip);
+        strcpy_s(entry.info, sizeof(entry.info), info);
+    }
+    if (file_msg) strcpy_s(entry.message, sizeof(entry.message), file_msg);
+    log_submit(&entry);
 }
 
 void log_message(const char *msg, ...)
 {
-    char buffer[LOG_BUFFER_SIZE];
+    DWORD error = GetLastError();
+    LogEntry entry = {0};
     va_list args;
     va_start(args, msg);
-    vsnprintf(buffer, sizeof(buffer), msg, args);
+    vsnprintf(entry.message, sizeof(entry.message), msg, args);
     va_end(args);
-    log_file_write(&g_runtime_file, buffer);
-    LogCallback callback = g_log_callback;
-    if (callback) callback(buffer);
+    log_submit(&entry);
+    SetLastError(error);
 }
 
 // Extract filename from full path  C:\path\chrome.exe  >> chrome.exe
@@ -258,40 +416,82 @@ void configure_tcp_socket(SOCKET sock, int bufsize, DWORD timeout)
 int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms)
 {
     u_long nonblock = 1;
-    ioctlsocket(s, FIONBIO, &nonblock);
-
-    int result = 0;
+    if (ioctlsocket(s, FIONBIO, &nonblock) == SOCKET_ERROR) return SOCKET_ERROR;
+    int err = 0;
     if (connect(s, addr, addrlen) == SOCKET_ERROR)
     {
-        if (WSAGetLastError() != WSAEWOULDBLOCK)
-        {
-            result = SOCKET_ERROR;
-        }
-        else
+        err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK)
         {
             fd_set wfds, efds;
             FD_ZERO(&wfds); FD_SET(s, &wfds);
             FD_ZERO(&efds); FD_SET(s, &efds);
             struct timeval tv = { timeout_ms / 1000, (timeout_ms % 1000) * 1000 };
             int sel = select(0, NULL, &wfds, &efds, &tv);
-            if (sel <= 0 || FD_ISSET(s, &efds))
-            {
-                result = SOCKET_ERROR;   // timed out or connect failed
-            }
+            if (sel == 0) err = WSAETIMEDOUT;
+            else if (sel == SOCKET_ERROR) err = WSAGetLastError();
             else
             {
-                int so_err = 0;
-                int errlen = sizeof(so_err);
-                getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&so_err, &errlen);
-                if (so_err != 0)
-                    result = SOCKET_ERROR;
+                int len = sizeof(err);
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == SOCKET_ERROR)
+                    err = WSAGetLastError();
             }
         }
     }
-
     u_long blocking = 0;
-    ioctlsocket(s, FIONBIO, &blocking);   // restore blocking for the handshake reads
-    return result;
+    if (ioctlsocket(s, FIONBIO, &blocking) == SOCKET_ERROR && err == 0)
+        err = WSAGetLastError();
+    WSASetLastError(err);
+    return err ? SOCKET_ERROR : 0;
+}
+
+// 一个连接线程只做一次协商，所有收发共享同一个截止时间。
+static __declspec(thread) ULONGLONG g_handshake_deadline;
+
+void proxy_handshake_begin(DWORD timeout_ms)
+{
+    g_handshake_deadline = GetTickCount64() + timeout_ms;
+    WSASetLastError(0);
+}
+
+void proxy_handshake_end(void)
+{
+    g_handshake_deadline = 0;
+}
+
+static BOOL handshake_set_timeout(SOCKET s, int option)
+{
+    if (!g_handshake_deadline) return TRUE;
+    ULONGLONG now = GetTickCount64();
+    if (now >= g_handshake_deadline)
+    {
+        WSASetLastError(WSAETIMEDOUT);
+        return FALSE;
+    }
+    DWORD remaining = (DWORD)(g_handshake_deadline - now);
+    return setsockopt(s, SOL_SOCKET, option, (const char *)&remaining, sizeof(remaining)) == 0;
+}
+
+int proxy_handshake_send(SOCKET s, const char *buf, int len)
+{
+    int sent = 0;
+    while (sent < len)
+    {
+        if (!handshake_set_timeout(s, SO_SNDTIMEO)) return SOCKET_ERROR;
+        int n = send(s, buf + sent, len - sent, 0);
+        if (n == 0 && g_handshake_deadline) WSASetLastError(WSAECONNRESET);
+        if (n <= 0) return SOCKET_ERROR;
+        sent += n;
+    }
+    return sent;
+}
+
+int proxy_handshake_recv(SOCKET s, char *buf, int len)
+{
+    if (!handshake_set_timeout(s, SO_RCVTIMEO)) return SOCKET_ERROR;
+    int n = recv(s, buf, len, 0);
+    if (n == 0 && g_handshake_deadline) WSASetLastError(WSAECONNRESET);
+    return n;
 }
 
 void configure_udp_socket(SOCKET sock, int bufsize, DWORD timeout)
@@ -330,7 +530,7 @@ int recv_n(SOCKET s, char *buf, int n)
 {
     int got = 0;
     while (got < n) {
-        int r = recv(s, buf + got, n - got, 0);
+        int r = proxy_handshake_recv(s, buf + got, n - got);
         if (r <= 0) return SOCKET_ERROR;  // 0 = peer closed, <0 = error/timeout
         got += r;
     }

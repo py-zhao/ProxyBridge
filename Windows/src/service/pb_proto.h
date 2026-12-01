@@ -19,7 +19,7 @@
 #define PB_SERVICE_NAME  L"ProxyBridgeSvc"
 #define PB_PIPE_CTL      L"\\\\.\\pipe\\ProxyBridgeCtl"
 #define PB_PIPE_EVT      L"\\\\.\\pipe\\ProxyBridgeEvt"
-#define PB_PROTO_VERSION 6   // 6: rule id per flow; 5: PBOP_GET_FLOWS (live connections); 4: PBOP_SET_LOG_ALL; 3: PBOP_SET_ENABLED (main switch); 2: per-rule localhost flag
+#define PB_PROTO_VERSION 7   // 7：支持重连后复用服务中的活动配置。
 #define PB_MSG_MAX       (64u * 1024u)
 #define PB_STR_MAX       (32u * 1024u)
 #define PB_NULL_STR      0xFFFFFFFFu
@@ -43,11 +43,21 @@ enum {
     PBOP_STOP,                // () -> bool
     PBOP_SET_ENABLED,         // bool -> 0   (main switch: 0 pauses all rules for new connections)
     PBOP_SET_LOG_ALL,         // bool -> 0   (1 = log every new connection, no de-duplication)
-    PBOP_GET_FLOWS            // u32 max -> u32 count, then per flow: u32 idLo, idHi, pid, flags (1 = UDP, 2 = IPv6), port,
+    PBOP_GET_FLOWS,           // u32 max -> u32 count, then per flow: u32 idLo, idHi, pid, flags (1 = UDP, 2 = IPv6), port,
                               //            proxyId, ruleId, ageMs (0xFFFFFFFF = unknown), sentLo, sentHi, recvLo, recvHi, str name, str host
                               // 请求可追加 u32 withTotals，支持时响应末尾追加 u64 发送总量、u64 接收总量。
+    PBOP_GET_PROFILE,         // () -> 是否运行、是否启用、配置与原生编号
+    PBOP_SAVE_PROFILE,        // 配置指纹与原生编号 -> bool
+    PBOP_RESET_PROFILE        // () -> bool
 };
 #define PB_FLOW_ROW_MAX (12u * 4u + (4u + 39u) + (4u + 63u))   // largest encoded flow row, in bytes
+#define PB_PROFILE_CFG_LIMIT 32
+#define PB_PROFILE_RULE_LIMIT 128
+typedef struct {
+    UINT64 stamp;
+    UINT32 cfgCount, ruleCount;
+    UINT32 cfg[PB_PROFILE_CFG_LIMIT], rule[PB_PROFILE_RULE_LIMIT];
+} PBProfileIds;
 
 enum {
     PBEVT_LOG = 1,            // str message
@@ -109,6 +119,27 @@ static void PbR_Str(PbR *r, char *out, size_t outCap, BOOL *isNull)
     size_t c = n < outCap - 1 ? n : outCap - 1;
     memcpy(out, r->buf + r->pos, c); out[c] = 0;
     r->pos += n;
+}
+
+static void PbW_Profile(PbW *w, const PBProfileIds *ids)
+{
+    PbW_U64(w, ids->stamp);
+    PbW_U32(w, ids->cfgCount);
+    PbW_U32(w, ids->ruleCount);
+    for (UINT32 i = 0; i < ids->cfgCount; i++) PbW_U32(w, ids->cfg[i]);
+    for (UINT32 i = 0; i < ids->ruleCount; i++) PbW_U32(w, ids->rule[i]);
+}
+
+static BOOL PbR_Profile(PbR *r, PBProfileIds *ids)
+{
+    ids->stamp = PbR_U64(r);
+    ids->cfgCount = PbR_U32(r);
+    ids->ruleCount = PbR_U32(r);
+    if (!r->ok || ids->cfgCount > PB_PROFILE_CFG_LIMIT || ids->ruleCount > PB_PROFILE_RULE_LIMIT)
+        return FALSE;
+    for (UINT32 i = 0; i < ids->cfgCount; i++) ids->cfg[i] = PbR_U32(r);
+    for (UINT32 i = 0; i < ids->ruleCount; i++) ids->rule[i] = PbR_U32(r);
+    return r->ok;
 }
 
 #endif // PB_PROTO_H

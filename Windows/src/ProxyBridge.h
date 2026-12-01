@@ -88,7 +88,9 @@ PROXYBRIDGE_API void ProxyBridge_SetEnabled(BOOL enable);   // main switch: FALS
 PROXYBRIDGE_API void ProxyBridge_SetLogCallback(LogCallback callback);
 PROXYBRIDGE_API void ProxyBridge_SetConnectionCallback(ConnectionCallback callback);
 PROXYBRIDGE_API void ProxyBridge_SetTrafficLoggingEnabled(BOOL enable);
+PROXYBRIDGE_API void ProxyBridge_SetLogDirectory(const wchar_t *directory);
 PROXYBRIDGE_API void ProxyBridge_ClearConnectionLogs(void);  // Clear connection history from memory
+PROXYBRIDGE_API void ProxyBridge_ResetProfile(void);
 PROXYBRIDGE_API BOOL ProxyBridge_Start(void);
 PROXYBRIDGE_API BOOL ProxyBridge_Stop(void);
 #ifdef __cplusplus

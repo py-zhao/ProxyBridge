@@ -192,15 +192,17 @@ static void log_connection_decision(BOOL ipv6, BOOL udp, DWORD pid,
     else
         snprintf(info, sizeof(info), "%s%s", verdict, suffix);
 
+    char file_msg[LOG_BUFFER_SIZE];
     if (write_file)
     {
         char src_ip[INET6_ADDRSTRLEN] = "?";
         inet_ntop(family, src, src_ip, sizeof(src_ip));
-        log_connection_file("%s %s app_pid=%lu image=\"%s\" src=[%s]:%u dst=[%s]:%u rule_id=%u proxy_id=%u route=\"%s\"",
-                            ipv6 ? "IPv6" : "IPv4", udp ? "UDP" : "TCP", pid, process, src_ip, src_port,
-                            dst_ip, dst_port, g_tl_rule_id, proxy ? proxy->config_id : proxy_id, info);
+        snprintf(file_msg, sizeof(file_msg), "%s %s app_pid=%lu image=\"%s\" src=[%s]:%u dst=[%s]:%u rule_id=%u proxy_id=%u route=\"%s\"",
+                 ipv6 ? "IPv6" : "IPv4", udp ? "UDP" : "TCP", pid, process, src_ip, src_port,
+                 dst_ip, dst_port, g_tl_rule_id, proxy ? proxy->config_id : proxy_id, info);
     }
-    if (callback) callback(extract_filename(process), pid, dst_ip, dst_port, info);
+    log_connection_event(callback ? extract_filename(process) : NULL, pid, dst_ip, dst_port,
+                         info, write_file ? file_msg : NULL);
     if (write_file) add_logged_connection(pid, key, dst_port, action);
 }
 
@@ -1037,6 +1039,13 @@ PROXYBRIDGE_API void ProxyBridge_ClearConnectionLogs(void)
     log_message("Connection logs cleared");
 }
 
+PROXYBRIDGE_API void ProxyBridge_ResetProfile(void)
+{
+    // 只清除规则和代理配置，已建立的 TCP 转发由各自的套接字维持。
+    while (rules_list) ProxyBridge_DeleteRule(rules_list->rule_id);
+    while (g_proxy_config_count) ProxyBridge_DeleteProxyConfig(g_proxy_configs[0].config_id);
+}
+
 // Dedicated cleanup thread - runs independently without blocking packet processing
 DWORD WINAPI cleanup_worker(LPVOID arg)
 {
@@ -1152,7 +1161,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     if (proxy_thread == NULL)
     {
         log_message("Failed to create TCP relay thread (Win32 error %lu)", GetLastError());
-        running = FALSE;
+        ProxyBridge_Stop();
         return FALSE;
     }
 
@@ -1161,10 +1170,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     if (cleanup_thread == NULL)
     {
         log_message("Failed to create cleanup thread (Win32 error %lu)", GetLastError());
-        running = FALSE;
-        WaitForSingleObject(proxy_thread, INFINITE);
-        CloseHandle(proxy_thread);
-        proxy_thread = NULL;
+        ProxyBridge_Stop();
         return FALSE;
     }
 
@@ -1174,13 +1180,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
         if (udp_relay_thread == NULL)
         {
             log_message("Failed to create UDP relay thread (Win32 error %lu)", GetLastError());
-            running = FALSE;
-            WaitForSingleObject(cleanup_thread, INFINITE);
-            CloseHandle(cleanup_thread);
-            cleanup_thread = NULL;
-            WaitForSingleObject(proxy_thread, INFINITE);
-            CloseHandle(proxy_thread);
-            proxy_thread = NULL;
+            ProxyBridge_Stop();
             return FALSE;
         }
     }
@@ -1235,10 +1235,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
                 log_message("Failed to open WinDivert (%lu): Ensure ProxyBridge is installed correctly and running as Administrator.", wd_err);
                 break;
         }
-        running = FALSE;
-        WaitForSingleObject(proxy_thread, INFINITE);
-        CloseHandle(proxy_thread);
-        proxy_thread = NULL;
+        ProxyBridge_Stop();
         return FALSE;
     }
 
@@ -1260,27 +1257,20 @@ PROXYBRIDGE_API BOOL ProxyBridge_Start(void)
     // Raise to the maximum so a burst of large packets never hits a byte cap.
     WinDivertSetParam(windivert_handle, WINDIVERT_PARAM_QUEUE_SIZE, 33553920);
 
+    if (!log_worker_start())
+    {
+        log_message("Failed to start log worker");
+        ProxyBridge_Stop();
+        return FALSE;
+    }
+
     for (int i = 0; i < NUM_PACKET_THREADS; i++)
     {
         packet_thread[i] = CreateThread(NULL, 0, packet_processor, NULL, 0, NULL);
         if (packet_thread[i] == NULL)
         {
             log_message("Failed to create packet processor thread (Win32 error %lu)", GetLastError());
-            running = FALSE;
-            for (int j = 0; j < i; j++)
-            {
-                if (packet_thread[j] != NULL)
-                {
-                    WaitForSingleObject(packet_thread[j], 5000);
-                    CloseHandle(packet_thread[j]);
-                    packet_thread[j] = NULL;
-                }
-            }
-            WinDivertClose(windivert_handle);
-            windivert_handle = INVALID_HANDLE_VALUE;
-            WaitForSingleObject(proxy_thread, INFINITE);
-            CloseHandle(proxy_thread);
-            proxy_thread = NULL;
+            ProxyBridge_Stop();
             return FALSE;
         }
     }
@@ -1410,6 +1400,7 @@ PROXYBRIDGE_API BOOL ProxyBridge_Stop(void)
     memset((void*)port_direct_bitmap,  0, sizeof(port_direct_bitmap));
 
     log_message("ProxyBridge stopped");
+    log_worker_stop();
 
     return TRUE;
 }
@@ -1429,11 +1420,9 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
             break;
         }
         case DLL_PROCESS_DETACH:
-            WSACleanup();
-            if (running)
-                ProxyBridge_Stop();
-            if (lpReserved == NULL)
-                log_files_close();
+            // 进程退出由系统回收资源。显式卸载前应在加载器锁外停止引擎。
+            if (lpReserved != NULL) break;
+            log_files_close();
             // Close all proxy config UDP sockets
             for (int i = 0; i < g_proxy_config_count; i++)
             {
@@ -1457,6 +1446,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
                 free(to_free);
             }
             ReleaseSRWLockExclusive(&g_rules_lock);
+            WSACleanup();
             break;
     }
     return TRUE;

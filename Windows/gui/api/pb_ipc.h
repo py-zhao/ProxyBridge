@@ -21,6 +21,7 @@ static HANDLE           g_ipcReader = NULL;
 static CRITICAL_SECTION g_ipcLock;          // one request/response at a time
 static CRITICAL_SECTION g_ipcTestLock;      // one proxy test at a time
 static BOOL             g_ipcInit = FALSE;
+static volatile LONG    g_ipcClosing = 0;
 static HANDLE           g_ipcTestDone = NULL;
 static volatile LONG    g_ipcTestResult = -1;
 static PBLogCallback        g_ipcLogCb = NULL;
@@ -33,7 +34,7 @@ static DWORD WINAPI PbIpcReader(LPVOID arg)
 {
     (void)arg;
     BYTE buf[PB_MSG_MAX];
-    for (;;)
+    while (!g_ipcClosing)
     {
         DWORD n = 0;
         if (!ReadFile(g_ipcEvt, buf, sizeof(buf), &n, NULL)) break;
@@ -191,6 +192,46 @@ static void IpcSetConnectionCallback(PBConnectionCallback cb) { g_ipcConnCb = cb
 static BOOL IpcStart(void) { PBIPC_BEGIN(PBOP_START); PBIPC_END(); }
 static BOOL IpcStop(void)  { PBIPC_BEGIN(PBOP_STOP);  PBIPC_END(); }
 
+static BOOL IpcGetProfile(PBProfileIds *ids, BOOL *running, BOOL *enabled)
+{
+    UINT32 op = PBOP_GET_PROFILE;
+    BYTE rsp[32 + PB_PROFILE_CFG_LIMIT * 4 + PB_PROFILE_RULE_LIMIT * 4];
+    DWORD got;
+    if (!PbIpcExchange((const BYTE *)&op, sizeof(op), rsp, sizeof(rsp), &got)) return FALSE;
+    PbR r; PbR_Init(&r, rsp, got);
+    *running = PbR_U32(&r) != 0;
+    *enabled = PbR_U32(&r) != 0;
+    return PbR_Profile(&r, ids) && r.pos == r.len;
+}
+
+static BOOL IpcSaveProfile(const PBProfileIds *ids)
+{
+    PBIPC_BEGIN(PBOP_SAVE_PROFILE);
+    PbW_Profile(&_w, ids);
+    PBIPC_END();
+}
+
+static BOOL IpcResetProfile(void) { PBIPC_BEGIN(PBOP_RESET_PROFILE); PBIPC_END(); }
+
+static void PB_CloseService(void)
+{
+    if (!g_ipcInit) return;
+    InterlockedExchange(&g_ipcClosing, 1);
+    EnterCriticalSection(&g_ipcLock);
+    if (g_ipcCtl != INVALID_HANDLE_VALUE) CloseHandle(g_ipcCtl);
+    g_ipcCtl = INVALID_HANDLE_VALUE;
+    LeaveCriticalSection(&g_ipcLock);
+    if (g_ipcReader)
+    {
+        do { CancelSynchronousIo(g_ipcReader); }
+        while (WaitForSingleObject(g_ipcReader, 20) == WAIT_TIMEOUT);
+        CloseHandle(g_ipcReader);
+        g_ipcReader = NULL;
+    }
+    if (g_ipcEvt != INVALID_HANDLE_VALUE) CloseHandle(g_ipcEvt);
+    g_ipcEvt = INVALID_HANDLE_VALUE;
+}
+
 // Asks the SCM to start the service (the installer grants interactive users this right).
 static void PbIpcTryStartService(void)
 {
@@ -246,7 +287,12 @@ static HANDLE PbIpcOpen(const wchar_t* name, DWORD access, DWORD* err)
         {
             if (!PbIpcServerIsOurs(h)) { CloseHandle(h); *err = ERROR_BAD_PIPE; return INVALID_HANDLE_VALUE; }
             DWORD mode = PIPE_READMODE_MESSAGE;
-            SetNamedPipeHandleState(h, &mode, NULL, NULL);
+            if (!SetNamedPipeHandleState(h, &mode, NULL, NULL))
+            {
+                *err = GetLastError();
+                CloseHandle(h);
+                return INVALID_HANDLE_VALUE;
+            }
             return h;
         }
         *err = GetLastError();
@@ -278,7 +324,7 @@ static int PB_LoadService(PBApi* api)
     if (ctl == INVALID_HANDLE_VALUE)
         return (err == ERROR_PIPE_BUSY) ? PB_IPC_BUSY : (err == ERROR_ACCESS_DENIED) ? PB_IPC_DENIED : PB_IPC_NO_SERVICE;
 
-    HANDLE evt = PbIpcOpen(PB_PIPE_EVT, GENERIC_READ, &err);
+    HANDLE evt = PbIpcOpen(PB_PIPE_EVT, GENERIC_READ | FILE_WRITE_ATTRIBUTES, &err);
     if (evt == INVALID_HANDLE_VALUE) { CloseHandle(ctl); return (err == ERROR_PIPE_BUSY) ? PB_IPC_BUSY : (err == ERROR_ACCESS_DENIED) ? PB_IPC_DENIED : PB_IPC_NO_SERVICE; }
 
     g_ipcCtl = ctl; g_ipcEvt = evt;
@@ -291,7 +337,9 @@ static int PB_LoadService(PBApi* api)
             return PB_IPC_BAD_VERSION;
         }
     }
+    InterlockedExchange(&g_ipcClosing, 0);
     g_ipcReader = CreateThread(NULL, 0, PbIpcReader, NULL, 0, NULL);
+    if (!g_ipcReader) { PB_CloseService(); return PB_IPC_NO_SERVICE; }
 
     ZeroMemory(api, sizeof(*api));
     api->AddProxyConfig = IpcAddProxyConfig;       api->EditProxyConfig = IpcEditProxyConfig;

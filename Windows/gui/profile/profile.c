@@ -167,6 +167,30 @@ static void profiles_dir(wchar_t* out, int cch)
 { wchar_t b[MAX_PATH]; base_dir(b, MAX_PATH); _snwprintf_s(out, cch, _TRUNCATE, L"%s\\profiles", b); }
 static void profile_path(const wchar_t* name, wchar_t* out, int cch)
 { wchar_t d[MAX_PATH]; profiles_dir(d, MAX_PATH); _snwprintf_s(out, cch, _TRUNCATE, L"%s\\%s.pbprofile", d, name); }
+
+UINT64 PB_ProfileStamp(const wchar_t* name)
+{
+    wchar_t path[MAX_PATH];
+    profile_path(name, path, ARRAYSIZE(path));
+    // 配置文件原子替换。用路径和文件标识区分版本，不读取或传输配置内容。
+    UINT64 stamp = 14695981039346656037ull;
+    for (const wchar_t *p = path; *p; p++) stamp = (stamp ^ *p) * 1099511628211ull;
+    HANDLE file = CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        BY_HANDLE_FILE_INFORMATION info;
+        if (GetFileInformationByHandle(file, &info))
+        {
+            DWORD values[] = { info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                               info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime,
+                               info.nFileSizeHigh, info.nFileSizeLow };
+            for (size_t i = 0; i < ARRAYSIZE(values); i++) stamp = (stamp ^ values[i]) * 1099511628211ull;
+        }
+        CloseHandle(file);
+    }
+    return stamp ? stamp : 1;
+}
 static void ensure_dirs(void)
 {
     wchar_t b[MAX_PATH], d[MAX_PATH];

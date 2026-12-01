@@ -279,7 +279,7 @@ if ($success) {
     # ProxyBridgeCore.dll / WinDivert, so ProxyBridge.exe itself does not need admin.
     Write-Host "`nBuilding service..." -ForegroundColor Green
     if ($script:foundVcvarsPath -and (Test-Path $script:foundVcvarsPath)) {
-        $svcArgs = "/nologo /O2 /GL /Gy /W4 /MT /GS /guard:cf /sdl /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE " +
+        $svcArgs = "/nologo /utf-8 /O2 /GL /Gy /W4 /MT /GS /guard:cf /sdl /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /DUNICODE /D_UNICODE " +
                    "src\service\pb_service.c src\service\svc.res " +
                    "/link /LTCG /OPT:REF /OPT:ICF /RELEASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT /SUBSYSTEM:CONSOLE " +
                    "advapi32.lib " +
@@ -293,8 +293,8 @@ if ($success) {
             Write-Host "  Service built: ProxyBridgeSvc.exe" -ForegroundColor Gray
             Remove-Item "*.obj" -Force -ErrorAction SilentlyContinue
         } else {
-            Write-Host "  Service build failed!" -ForegroundColor Red
             Write-Host $svcOut
+            throw "Service build failed. Installer generation was skipped."
         }
     } else {
         Write-Host "  Skipped: MSVC not found" -ForegroundColor Yellow

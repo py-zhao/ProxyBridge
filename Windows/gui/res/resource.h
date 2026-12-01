@@ -59,6 +59,7 @@
 #define IDM_HELP_ABOUT              220
 #define IDM_HELP_DOCS               221
 #define IDM_HELP_UPDATE             222
+#define IDM_HELP_LOG_FOLDER         219
 #define IDM_TRAY_SHOW               230
 #define IDM_TRAY_EXIT               231
 #define IDM_PROFILE_NEW             240

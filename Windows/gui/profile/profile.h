@@ -97,6 +97,7 @@ void PB_SetLightTheme(BOOL light);
 void PB_ProfileDefaults(PBProfile* p, const wchar_t* name);
 void PB_ProfileLoad(const wchar_t* name, PBProfile* p);
 BOOL PB_ProfileSave(const wchar_t* name, const PBProfile* p);
+UINT64 PB_ProfileStamp(const wchar_t* name);
 
 // Management.
 int  PB_ProfileList(wchar_t names[][PB_NAME_MAX], int maxNames);   // returns count
