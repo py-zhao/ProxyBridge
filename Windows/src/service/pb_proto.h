@@ -1,4 +1,4 @@
-// pb_proto.h - wire protocol between ProxyBridge.exe (unprivileged GUI) and
+﻿// pb_proto.h - wire protocol between ProxyBridge.exe (unprivileged GUI) and
 // ProxyBridgeSvc.exe (LocalSystem service that owns ProxyBridgeCore.dll / WinDivert).
 //
 // Two message-mode named pipes, one client at a time:
@@ -45,6 +45,7 @@ enum {
     PBOP_SET_LOG_ALL,         // bool -> 0   (1 = log every new connection, no de-duplication)
     PBOP_GET_FLOWS            // u32 max -> u32 count, then per flow: u32 idLo, idHi, pid, flags (1 = UDP, 2 = IPv6), port,
                               //            proxyId, ruleId, ageMs (0xFFFFFFFF = unknown), sentLo, sentHi, recvLo, recvHi, str name, str host
+                              // 请求可追加 u32 withTotals，支持时响应末尾追加 u64 发送总量、u64 接收总量。
 };
 #define PB_FLOW_ROW_MAX (12u * 4u + (4u + 39u) + (4u + 63u))   // largest encoded flow row, in bytes
 
@@ -63,6 +64,11 @@ static void PbW_U32(PbW *w, UINT32 v)
 {
     if (!w->ok || w->len + 4 > w->cap) { w->ok = FALSE; return; }
     memcpy(w->buf + w->len, &v, 4); w->len += 4;
+}
+static void PbW_U64(PbW *w, UINT64 v)
+{
+    PbW_U32(w, (UINT32)v);
+    PbW_U32(w, (UINT32)(v >> 32));
 }
 static void PbW_Str(PbW *w, const char *s)
 {
@@ -84,6 +90,11 @@ static UINT32 PbR_U32(PbR *r)
     if (!r->ok || r->pos + 4 > r->len) { r->ok = FALSE; return 0; }
     memcpy(&v, r->buf + r->pos, 4); r->pos += 4;
     return v;
+}
+static UINT64 PbR_U64(PbR *r)
+{
+    UINT32 lo = PbR_U32(r), hi = PbR_U32(r);
+    return ((UINT64)hi << 32) | lo;
 }
 // Copies into out (always NUL-terminated, truncated to outCap-1). Returns FALSE if the string
 // was NULL (out[0] = 0) or the message is malformed. *isNull is set for the NULL case.

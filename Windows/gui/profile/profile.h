@@ -89,6 +89,10 @@ void PB_SetActiveProfile(const wchar_t* name);
 BOOL PB_GetCheckUpdates(void);
 void PB_SetCheckUpdates(BOOL enable);
 
+// 应用级外观设置。
+BOOL PB_GetLightTheme(void);
+void PB_SetLightTheme(BOOL light);
+
 // *.pbprofile. Load fills defaults if the file is missing/invalid.
 void PB_ProfileDefaults(PBProfile* p, const wchar_t* name);
 void PB_ProfileLoad(const wchar_t* name, PBProfile* p);

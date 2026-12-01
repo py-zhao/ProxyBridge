@@ -267,7 +267,7 @@ BOOL parse_token_list(const char *list, const char *delimiters, token_match_func
 void configure_tcp_socket(SOCKET sock, int bufsize, DWORD timeout);
 int connect_with_timeout(SOCKET s, const struct sockaddr *addr, int addrlen, int timeout_ms);
 void configure_udp_socket(SOCKET sock, int bufsize, DWORD timeout);
-int send_all(SOCKET sock, const char *buf, int len);
+int send_all(SOCKET sock, const char *buf, int len, int *written);
 int recv_n(SOCKET s, char *buf, int n);
 UINT32 parse_ipv4(const char *ip);
 UINT32 resolve_hostname(const char *hostname);

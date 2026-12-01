@@ -153,15 +153,15 @@ void configure_udp_socket(SOCKET sock, int bufsize, DWORD timeout)
 #endif
 }
 
-int send_all(SOCKET sock, const char *buf, int len)
+int send_all(SOCKET sock, const char *buf, int len, int *written)
 {
-    int sent = 0;
-    while (sent < len) {
-        int n = send(sock, buf + sent, len - sent, 0);
+    *written = 0;
+    while (*written < len) {
+        int n = send(sock, buf + *written, len - *written, 0);
         if (n == SOCKET_ERROR) return SOCKET_ERROR;
-        sent += n;
+        *written += n;
     }
-    return sent;
+    return *written;
 }
 
 // Read exactly n bytes, looping over partial TCP segments. SOCKS5/HTTP replies can be

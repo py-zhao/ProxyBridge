@@ -138,34 +138,52 @@ static UINT32 IpcGetRulePos(UINT32 id) { PBIPC_BEGIN(PBOP_GET_RULE_POS); PbW_U32
 static void IpcSetTrafficLog(BOOL v)  { PBIPC_BEGIN(PBOP_SET_TRAFFIC_LOG); PbW_U32(&_w, v != 0); PbIpcCall(_b, _w.len); }
 static void IpcClearConnLogs(void)    { PBIPC_BEGIN(PBOP_CLEAR_CONN_LOGS); PbIpcCall(_b, _w.len); }
 static void IpcSetLogAll(BOOL v)      { PBIPC_BEGIN(PBOP_SET_LOG_ALL);     PbW_U32(&_w, v != 0); PbIpcCall(_b, _w.len); }
+// 总计随连接快照返回，由同一个轮询线程读取。
+static UINT64 g_ipcTrafficSent, g_ipcTrafficReceived;
+static BOOL g_ipcHasTraffic;
+
+static BOOL IpcGetTrafficTotals(UINT64 *sent, UINT64 *received)
+{
+    if (!g_ipcHasTraffic || !sent || !received) return FALSE;
+    *sent = g_ipcTrafficSent;
+    *received = g_ipcTrafficReceived;
+    return TRUE;
+}
+
 // Live connections: asks the service for up to max flows. Every field is bounds-checked; a malformed reply yields 0.
 static UINT32 IpcGetFlows(PBFlow *out, UINT32 max)
 {
+    g_ipcHasTraffic = FALSE;
     if (out == NULL || max == 0) return 0;
     if (max > PB_FLOWS_MAX_GUI) max = PB_FLOWS_MAX_GUI;
     BYTE req[16]; PbW w; PbW_Init(&w, req, sizeof(req)); PbW_U32(&w, PBOP_GET_FLOWS); PbW_U32(&w, max);
+    PbW_U32(&w, 1);
     static BYTE rsp[PB_MSG_MAX];                     // one poller at a time (g_ipcLock is taken inside the exchange)
     DWORD got = 0;
     if (!PbIpcExchange(req, w.len, rsp, sizeof(rsp), &got)) return 0;
     PbR r; PbR_Init(&r, rsp, got);
     UINT32 n = PbR_U32(&r);
     if (!r.ok || n > max) return 0;
-    UINT32 i = 0;
-    for (; i < n; i++)
+    for (UINT32 i = 0; i < n; i++)
     {
         PBFlow *f = &out[i];
         ZeroMemory(f, sizeof(*f));
-        UINT32 lo = PbR_U32(&r), hi = PbR_U32(&r);  f->id = ((UINT64)hi << 32) | lo;
+        f->id = PbR_U64(&r);
         f->pid = PbR_U32(&r);
         UINT32 flags = PbR_U32(&r);  f->is_udp = (flags & 1) != 0; f->is_ipv6 = (flags & 2) != 0;
         UINT32 port = PbR_U32(&r);   f->port = (UINT16)port;
         f->proxy_config_id = PbR_U32(&r); f->rule_id = PbR_U32(&r); f->age_ms = PbR_U32(&r);
-        lo = PbR_U32(&r); hi = PbR_U32(&r);  f->sent = ((UINT64)hi << 32) | lo;
-        lo = PbR_U32(&r); hi = PbR_U32(&r);  f->received = ((UINT64)hi << 32) | lo;
+        f->sent = PbR_U64(&r); f->received = PbR_U64(&r);
         PbR_Str(&r, f->name, sizeof(f->name), NULL); PbR_Str(&r, f->host, sizeof(f->host), NULL);
-        if (!r.ok || port > 65535) break;
+        if (!r.ok || port > 65535) return 0;
     }
-    return i == n ? n : 0;
+    if (r.len - r.pos >= 16)
+    {
+        g_ipcTrafficSent = PbR_U64(&r);
+        g_ipcTrafficReceived = PbR_U64(&r);
+        g_ipcHasTraffic = r.ok;
+    }
+    return n;
 }
 static void IpcSetEnabled(BOOL v)     { PBIPC_BEGIN(PBOP_SET_ENABLED);     PbW_U32(&_w, v != 0); PbIpcCall(_b, _w.len); }
 static void IpcSetLogCallback(PBLogCallback cb)               { g_ipcLogCb = cb; }
@@ -287,6 +305,7 @@ static int PB_LoadService(PBApi* api)
     api->SetTrafficLoggingEnabled = IpcSetTrafficLog;   api->SetEnabled = IpcSetEnabled;   api->SetLogEveryConnection = IpcSetLogAll;
     api->ClearConnectionLogs = IpcClearConnLogs;   api->Start = IpcStart; api->Stop = IpcStop;
     api->GetFlows = IpcGetFlows;
+    api->GetTrafficTotals = IpcGetTrafficTotals;
     return PB_IPC_OK;
 }
 

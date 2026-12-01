@@ -18,12 +18,14 @@
 #include <tlhelp32.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <richedit.h>
 #define COBJMACROS
 #include <shobjidl.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "res/resource.h"
 #include "api/pb_api.h"
 #include "api/pb_ipc.h"
@@ -40,22 +42,7 @@
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "uxtheme.lib")
 
-// dark theme
-#define C_BG      RGB(0x1E, 0x1E, 0x1E)   // window / edit background
-#define C_PANEL   RGB(0x25, 0x25, 0x26)   // strip background
-#define C_TEXT    RGB(0xD4, 0xD4, 0xD4)
-#define C_DIM     RGB(0x8A, 0x8A, 0x8A)
-#define C_TAB     RGB(0x2D, 0x2D, 0x30)   // inactive tab
-#define C_TABSEL  RGB(0x1E, 0x1E, 0x1E)   // active tab (matches content)
-#define C_TABHOT  RGB(0x3E, 0x3E, 0x42)   // hovered tab
-#define C_ACCENT  RGB(0x00, 0x7A, 0xCC)   // active-tab top strip
-#define C_MENU    RGB(0x2D, 0x2D, 0x30)
-#define C_MENUHOT RGB(0x3E, 0x3E, 0x46)
-#define C_LINE    RGB(0x3F, 0x3F, 0x46)
-#define C_WARN    RGB(0xD7, 0xA5, 0x22)   // amber hint for the UDP note
-
-static HBRUSH g_brBg, g_brPanel, g_brTab, g_brTabSel, g_brTabHot, g_brAccent, g_brMenu, g_brMenuHot;
-static int    g_tabHot = -1;   // hovered tab index (owner-draw)
+#include "ui/theme.h"
 
 // Undocumented immersive-menu messages (as used by Windows Terminal's dark-mode shim).
 #define WM_UAHDRAWMENU     0x0091
@@ -65,12 +52,6 @@ typedef struct { DWORD rgcx[4]; DWORD fUpdateMaxWidths : 2; } UAHMENUPOPUPMETRIC
 typedef struct { HMENU hmenu; HDC hdc; DWORD dwFlags; } UAHMENU;
 typedef struct { int iPosition; UAHMENUITEMMETRICS umim; UAHMENUPOPUPMETRICS umpm; } UAHMENUITEM;
 typedef struct { DRAWITEMSTRUCT dis; UAHMENU um; UAHMENUITEM umi; } UAHDRAWMENUITEM;
-
-// uxtheme.dll dark-mode ordinals (1903+). Loaded dynamically.
-typedef enum { APPMODE_DEFAULT, APPMODE_ALLOWDARK, APPMODE_FORCEDARK, APPMODE_FORCELIGHT, APPMODE_MAX } PreferredAppMode;
-typedef PreferredAppMode (WINAPI *fnSetPreferredAppMode)(PreferredAppMode);
-typedef BOOL (WINAPI *fnAllowDarkModeForWindow)(HWND, BOOL);
-typedef void (WINAPI *fnFlushMenuThemes)(void);
 
 #define WM_APP_LOG   (WM_APP + 1)
 #define WM_APP_CONN  (WM_APP + 2)
@@ -85,16 +66,11 @@ typedef void (WINAPI *fnFlushMenuThemes)(void);
 // globals
 static PBApi     g_api;
 static HWND      g_hMain, g_hTab, g_hConnLog, g_hActLog;
-static HWND      g_hConnSearch, g_hConnClear, g_hActSearch, g_hActClear;
-static HFONT     g_hIcon;                 // Segoe MDL2 Assets glyph font for the menu-bar icons
-static HFONT     g_hMenuFont;             // menu-bar font (owner-drawn top items => taller bar)
-static RECT      g_rcTbSet, g_rcTbRules;  // menu-bar icon hit-rects (window-relative)
-static int       g_tbHot = -1;            // hovered menu-bar icon: 0 = settings, 1 = rules
-#define MENUBAR_EXTRA 12                  // extra height added to the menu row
+static HWND      g_hConnSearch, g_hActSearch;
+static HFONT     g_hMenuFont;
 #define IDC_CONN_SEARCH 3001
-#define IDC_CONN_CLEAR  3002
+#define IDC_CLEAR_LOGS  3002
 #define IDC_ACT_SEARCH  3003
-#define IDC_ACT_CLEAR   3004
 
 // Per-log line store so the search box can filter without losing lines. New lines append to
 // the edit only when they match the active filter; changing the filter re-renders from here.
@@ -112,7 +88,6 @@ typedef struct {
 static LogStore g_connStore, g_actStore;
 #define TIMER_LOG 1                // batched log-flush timer
 static int g_idleTicks = 0;        // consecutive idle flushes (for working-set trim)
-static HFONT     g_hMono, g_hUi;
 
 // Text scale. g_dpi is the system DPI (the app is system-DPI aware, so nothing is scaled for
 // us); g_zoom is the user's extra text-size percentage (Settings > Text Size, Ctrl+wheel,
@@ -177,9 +152,12 @@ static void UnapplyProfile(void);
 static void SwitchToProfile(const wchar_t* name);
 static void RebuildProfileMenu(HWND hwnd);
 static void UpdateTitle(void);
+static void UpdateMainStatus(void);
+static void LocalizeMainControls(void);
 static void SyncMenuChecks(HWND hwnd);
 static void BuildMainMenu(HWND hwnd);
 static void ApplyZoom(HWND hwnd);
+static void LayoutMain(HWND hwnd);
 static void RelocalizeUI(HWND hwnd);
 static UINT32 EngineAddRule(PBRule* r);
 static void EngineEditRule(PBRule* r);
@@ -342,6 +320,7 @@ static void UpdateTitle(void)
 {
     wchar_t t[160]; _snwprintf_s(t, 160, _TRUNCATE, L"%s - %s%s", APP_TITLE, g_activeProfile, g_proxyEnabled ? L"" : T(S_TITLE_PAUSED));
     SetWindowTextW(g_hMain, t);
+    UpdateMainStatus();
 }
 
 // Add an owner-drawn top-level menu item (so the menu row can be taller). The label pointer
@@ -364,14 +343,6 @@ static void BuildMainMenu(HWND hwnd)
 {
     HMENU bar = CreateMenu();
 
-    HMENU proxy = CreatePopupMenu();
-    AppendMenuW(proxy, MF_STRING, IDM_PROXY_ENABLE,   T(S_M_ENABLE));       // main on/off switch
-    AppendMenuW(proxy, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(proxy, MF_STRING, IDM_PROXY_SETTINGS, T(S_M_PROXY_SETTINGS));
-    AppendMenuW(proxy, MF_STRING, IDM_PROXY_RULES,    T(S_M_PROXY_RULES));
-    AppendMenuW(proxy, MF_STRING, IDM_LOG_FILTERS,    T(S_M_LOGFILTERS));
-    AppendTopMenu(bar, proxy, T(S_M_PROXY));
-
     HMENU profile = CreatePopupMenu();
     AppendMenuW(profile, MF_STRING, IDM_PROFILE_NEW,    T(S_M_NEWPROFILE));
     AppendMenuW(profile, MF_STRING, IDM_PROFILE_RENAME, T(S_M_RENAME));
@@ -382,7 +353,17 @@ static void BuildMainMenu(HWND hwnd)
     AppendMenuW(profile, MF_SEPARATOR, 0, NULL);
     g_switchMenu = CreatePopupMenu();
     AppendMenuW(profile, MF_POPUP, (UINT_PTR)g_switchMenu, T(S_M_SWITCH));
-    AppendTopMenu(bar, profile, T(S_M_PROFILE));
+    AppendTopMenu(bar, profile, T(S_M_FILE));
+
+    HMENU proxy = CreatePopupMenu();
+    AppendMenuW(proxy, MF_STRING, IDM_PROXY_ENABLE, T(S_M_ENABLE));
+    AppendMenuW(proxy, MF_STRING, IDM_PROXY_SETTINGS, T(S_M_PROXY_SETTINGS));
+    AppendTopMenu(bar, proxy, T(S_M_PROXY));
+
+    HMENU rules = CreatePopupMenu();
+    AppendMenuW(rules, MF_STRING, IDM_PROXY_RULES, T(S_M_PROXY_RULES));
+    AppendMenuW(rules, MF_STRING, IDM_LOG_FILTERS, T(S_M_LOGFILTERS));
+    AppendTopMenu(bar, rules, T(S_M_RULES));
 
     HMENU settings = CreatePopupMenu();
     AppendMenuW(settings, MF_STRING, IDM_SET_TRAFFICLOG,  T(S_M_TRAFFIC));
@@ -395,6 +376,10 @@ static void BuildMainMenu(HWND hwnd)
     AppendMenuW(settings, MF_STRING, IDM_ZOOM_OUT,   T(S_M_ZOOM_OUT));
     AppendMenuW(settings, MF_STRING, IDM_ZOOM_RESET, T(S_M_ZOOM_RESET));
     AppendMenuW(settings, MF_SEPARATOR, 0, NULL);
+    HMENU appearance = CreatePopupMenu();
+    AppendMenuW(appearance, MF_STRING, IDM_THEME_DARK, T(S_M_THEME_DARK));
+    AppendMenuW(appearance, MF_STRING, IDM_THEME_LIGHT, T(S_M_THEME_LIGHT));
+    AppendMenuW(settings, MF_POPUP, (UINT_PTR)appearance, T(S_M_APPEARANCE));
     HMENU lang = CreatePopupMenu();
     AppendMenuW(lang, MF_STRING, IDM_LANG_EN, T(S_M_LANG_EN));
     AppendMenuW(lang, MF_STRING, IDM_LANG_ZH, T(S_M_LANG_ZH));
@@ -433,21 +418,10 @@ static void RelocalizeUI(HWND hwnd)
     BuildMainMenu(hwnd);
     RebuildProfileMenu(hwnd);
     SyncMenuChecks(hwnd);
-    TCITEMW ti; ti.mask = TCIF_TEXT;
-    ti.pszText = (LPWSTR)T(S_TAB_CONN); TabCtrl_SetItem(g_hTab, 0, &ti);
-    ti.pszText = (LPWSTR)T(S_TAB_ACT);  TabCtrl_SetItem(g_hTab, 1, &ti);
-    ti.pszText = (LPWSTR)T(S_TAB_FLOWS); TabCtrl_SetItem(g_hTab, 2, &ti);
-    FlowsSetColumns();
-    SetWindowTextW(g_hFlowsClear, T(S_FL_CLEAR));
-    // The tab strip, the Clear buttons and the search cue banners all carry localized
-    // text too - refresh them here so a language switch updates them without a restart.
-    SetWindowTextW(g_hConnClear, T(S_BTN_CLEARLOGS));
-    SetWindowTextW(g_hActClear,  T(S_BTN_CLEARLOGS));
-    SendMessageW(g_hConnSearch, EM_SETCUEBANNER, TRUE, (LPARAM)T(S_SEARCH_CUE));
-    SendMessageW(g_hActSearch,  EM_SETCUEBANNER, TRUE, (LPARAM)T(S_SEARCH_CUE));
-    InvalidateRect(g_hTab, NULL, TRUE);
+    LocalizeMainControls();
     UpdateTitle();
     DrawMenuBar(hwnd);
+    LayoutMain(hwnd);
 }
 
 // single-instance + Run at Startup (split out)
@@ -479,110 +453,6 @@ static void TrayUpdateTip(void)
 static void TrayRemove(void) { if (g_trayAdded) { Shell_NotifyIconW(NIM_DELETE, &g_tray); g_trayAdded = FALSE; } }
 static void ShowMainWindow(HWND hwnd) { ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); }
 
-// Creates the three main-window fonts at the current DPI * zoom. Existing handles are left
-// alone so the caller can swap them onto the controls first and delete the old ones after.
-static void MakeFonts(void)
-{
-    g_hUi   = CreateFontW(-Sc(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                          DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_hMono = CreateFontW(-Sc(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
-                          FIXED_PITCH | FF_MODERN, L"Consolas");
-    g_hIcon = CreateFontW(-Sc(18), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                          DEFAULT_PITCH | FF_DONTCARE, L"Segoe MDL2 Assets");
-}
-
-static void LayoutMain(HWND hwnd);
-static void DrawMenuBar2(HWND hwnd);
-static void SaveActive(void);
-
-// Applies g_zoom: new fonts onto every control, relayout, then free the old fonts.
-static void ApplyZoom(HWND hwnd)
-{
-    HFONT oUi = g_hUi, oMono = g_hMono, oIcon = g_hIcon;
-    MakeFonts();
-    SendMessageW(g_hTab,        WM_SETFONT, (WPARAM)g_hUi,   TRUE);
-    SendMessageW(g_hConnLog,    WM_SETFONT, (WPARAM)g_hMono, TRUE);
-    SendMessageW(g_hActLog,     WM_SETFONT, (WPARAM)g_hMono, TRUE);
-    SendMessageW(g_hFlows,      WM_SETFONT, (WPARAM)g_hUi,   TRUE);
-    SendMessageW(g_hFlowsClear, WM_SETFONT, (WPARAM)g_hUi,   TRUE);
-    SendMessageW(g_hConnSearch, WM_SETFONT, (WPARAM)g_hUi,   TRUE);
-    SendMessageW(g_hActSearch,  WM_SETFONT, (WPARAM)g_hUi,   TRUE);
-    SendMessageW(g_hConnClear,  WM_SETFONT, (WPARAM)g_hUi,   TRUE);
-    SendMessageW(g_hActClear,   WM_SETFONT, (WPARAM)g_hUi,   TRUE);
-    if (oUi)   DeleteObject(oUi);
-    if (oMono) DeleteObject(oMono);
-    if (oIcon) DeleteObject(oIcon);
-    LayoutMain(hwnd);
-    InvalidateRect(hwnd, NULL, TRUE);
-    RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
-    DrawMenuBar2(hwnd);
-}
-
-// pct: absolute percentage, clamped to 60..300.
-static void SetZoom(HWND hwnd, int pct)
-{
-    if (pct < 60) pct = 60;
-    if (pct > 300) pct = 300;
-    if (pct == g_zoom) return;
-    g_zoom = pct;
-    g_profile.fontZoom = pct;
-    ApplyZoom(hwnd);
-    SaveActive();
-}
-
-// Ctrl + mouse wheel / Ctrl + '+' '-' '0' on the log boxes and search fields.
-static LRESULT CALLBACK ZoomSubclass(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
-{
-    (void)id;
-    HWND main = (HWND)ref;
-    if (m == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(w) & MK_CONTROL))
-    {
-        int d = GET_WHEEL_DELTA_WPARAM(w);
-        if (d != 0) SetZoom(main, g_zoom + (d > 0 ? 10 : -10));
-        return 0;
-    }
-    if (m == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000))
-    {
-        if (w == VK_ADD || w == VK_OEM_PLUS)       { SetZoom(main, g_zoom + 10); return 0; }
-        if (w == VK_SUBTRACT || w == VK_OEM_MINUS) { SetZoom(main, g_zoom - 10); return 0; }
-        if (w == L'0' || w == VK_NUMPAD0)          { SetZoom(main, 100);         return 0; }
-    }
-    return DefSubclassProc(h, m, w, l);
-}
-
-static void LayoutMain(HWND hwnd)
-{
-    RECT rc; GetClientRect(hwnd, &rc);
-    int tabTop = Sc(6), tabH = Sc(32);       // small gap below the menu bar
-    MoveWindow(g_hTab, 0, tabTop, rc.right, tabH, TRUE);
-    int top = tabTop + tabH + Sc(6);
-    int barH = Sc(30), clearW = Sc(130), gap = Sc(6);
-    int searchW = rc.right - 4 - clearW - gap - 4;
-    int logTop = top + barH + 4;
-    int logH = rc.bottom - logTop - 4; if (logH < 0) logH = 0;
-    // search box + Clear button row, then the log below (both tabs share the same rect)
-    MoveWindow(g_hConnSearch, 4, top, searchW, barH - 6, TRUE);
-    MoveWindow(g_hActSearch,  4, top, searchW, barH - 6, TRUE);
-    MoveWindow(g_hConnClear,  4 + searchW + gap, top - 1, clearW, barH - 2, TRUE);
-    MoveWindow(g_hActClear,   4 + searchW + gap, top - 1, clearW, barH - 2, TRUE);
-    MoveWindow(g_hConnLog, 2, logTop, rc.right - 4, logH, TRUE);
-    MoveWindow(g_hActLog,  2, logTop, rc.right - 4, logH, TRUE);
-    MoveWindow(g_hFlowsClear, 4, top - 1, clearW, barH - 2, TRUE);
-    MoveWindow(g_hFlows, 2, logTop, rc.right - 4, logH, TRUE);
-}
-static void SelectTab(int idx)
-{
-    int c = (idx == 0) ? SW_SHOW : SW_HIDE;
-    int a = (idx == 1) ? SW_SHOW : SW_HIDE;
-    int f = (idx == 2) ? SW_SHOW : SW_HIDE;
-    ShowWindow(g_hFlows, f); ShowWindow(g_hFlowsClear, f);
-    FlowsActivate(g_hMain, idx == 2);
-    ShowWindow(g_hConnLog, c); ShowWindow(g_hConnSearch, c); ShowWindow(g_hConnClear, c);
-    ShowWindow(g_hActLog,  a); ShowWindow(g_hActSearch,  a); ShowWindow(g_hActClear,  a);
-}
 static void SyncMenuChecks(HWND hwnd)
 {
     HMENU m = GetMenu(hwnd);
@@ -592,6 +462,9 @@ static void SyncMenuChecks(HWND hwnd)
     CheckMenuItem(m, IDM_SET_STARTUP,     MF_BYCOMMAND | (g_startup    ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_SET_AUTOCLEAR,   MF_BYCOMMAND | (g_autoClear  ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(m, IDM_SET_LOGALL,      MF_BYCOMMAND | (g_logEvery   ? MF_CHECKED : MF_UNCHECKED));
+    BOOL light = IsLightTheme();
+    CheckMenuItem(m, IDM_THEME_DARK,  MF_BYCOMMAND | (light ? MF_UNCHECKED : MF_CHECKED));
+    CheckMenuItem(m, IDM_THEME_LIGHT, MF_BYCOMMAND | (light ? MF_CHECKED : MF_UNCHECKED));
     int zh = (_wcsicmp(g_profile.language, L"zh") == 0);
     CheckMenuItem(m, IDM_LANG_EN, MF_BYCOMMAND | (zh ? MF_UNCHECKED : MF_CHECKED));
     CheckMenuItem(m, IDM_LANG_ZH, MF_BYCOMMAND | (zh ? MF_CHECKED : MF_UNCHECKED));
@@ -612,61 +485,9 @@ static BOOL PickFile(HWND owner, BOOL save, wchar_t* path, int cch)
     return save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
 }
 
-// dark theme helpers (split out)
-#include "ui/theme.h"
+#include "ui/dashboard.h"
 // update checker (split out)
 #include "ui/update.h"
-
-// Fully paints the (non-client, owner-drawn) menu bar dark: fills the bar, redraws each
-// top-item label, and draws the two quick-access glyph icons right after the last item.
-// Records the icon rects for hit-testing. Called on WM_NCPAINT / WM_NCACTIVATE / WM_SIZE.
-static void DrawMenuBar2(HWND hwnd)
-{
-    if (!g_hMenuFont) return;
-    HMENU bar = GetMenu(hwnd);
-    MENUBARINFO mbi; mbi.cbSize = sizeof(mbi);
-    if (!bar || !GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi)) return;
-    RECT wr; GetWindowRect(hwnd, &wr);
-    RECT br = mbi.rcBar; OffsetRect(&br, -wr.left, -wr.top);
-    int barH = br.bottom - br.top;
-    if (barH <= 0) return;
-
-    HDC dc = GetWindowDC(hwnd);
-    FillRect(dc, &br, g_brMenu);                       // whole bar dark
-
-    HFONT of = (HFONT)SelectObject(dc, g_hMenuFont);
-    SetBkMode(dc, TRANSPARENT);
-    int count = GetMenuItemCount(bar);
-    int lastRight = br.left + 8;
-    for (int i = 0; i < count; i++)
-    {
-        RECT ir; if (!GetMenuItemRect(hwnd, bar, i, &ir)) continue;
-        OffsetRect(&ir, -wr.left, -wr.top);
-        wchar_t txt[64] = {0};
-        MENUITEMINFOW mii; mii.cbSize = sizeof(mii); mii.fMask = MIIM_STRING;
-        mii.dwTypeData = txt; mii.cch = 64;
-        GetMenuItemInfoW(bar, i, TRUE, &mii);
-        SetTextColor(dc, C_TEXT);
-        DrawTextW(dc, txt, -1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_HIDEPREFIX);
-        if (ir.right > lastRight) lastRight = ir.right;
-    }
-
-    int iw = barH;                                     // square icon cells
-    int startX = lastRight + 10;
-    SetRect(&g_rcTbSet,   startX,          br.top, startX + iw,          br.top + barH);
-    SetRect(&g_rcTbRules, startX + iw + 2, br.top, startX + iw + 2 + iw, br.top + barH);
-    SelectObject(dc, g_hIcon);
-    const wchar_t* glyph[2] = { L"\xE713", L"\xE8FD" }; // gear, list
-    RECT* r[2] = { &g_rcTbSet, &g_rcTbRules };
-    for (int i = 0; i < 2; i++)
-    {
-        FillRect(dc, r[i], (g_tbHot == i) ? g_brMenuHot : g_brMenu);
-        SetTextColor(dc, (g_tbHot == i) ? C_TEXT : C_DIM);
-        DrawTextW(dc, glyph[i], -1, r[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    SelectObject(dc, of);
-    ReleaseDC(hwnd, dc);
-}
 
 // main window proc
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -679,66 +500,25 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         ChangeWindowMessageFilterEx(hwnd, g_wmTaskbarCreated, MSGFLT_ALLOW, NULL);
-        MakeFonts();
-        g_hTab = CreateWindowExW(0, WC_TABCONTROLW, NULL,
-                                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_OWNERDRAWFIXED,
-                                 0, 0, 0, 0, hwnd, NULL, g_hInst, NULL);
-        SendMessageW(g_hTab, WM_SETFONT, (WPARAM)g_hUi, TRUE);
-        TCITEMW ti; ti.mask = TCIF_TEXT;
-        ti.pszText = (LPWSTR)T(S_TAB_CONN); TabCtrl_InsertItem(g_hTab, 0, &ti);
-        ti.pszText = (LPWSTR)T(S_TAB_ACT);  TabCtrl_InsertItem(g_hTab, 1, &ti);
-        ti.pszText = (LPWSTR)T(S_TAB_FLOWS); TabCtrl_InsertItem(g_hTab, 2, &ti);
-        FlowsCreate(hwnd);
-        SendMessageW(g_hFlows, WM_SETFONT, (WPARAM)g_hUi, TRUE);
-    SendMessageW(g_hFlowsClear, WM_SETFONT, (WPARAM)g_hUi, TRUE);
-
-        DWORD es = WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER;
-        g_hConnLog = CreateWindowExW(0, L"EDIT", NULL, es | WS_VISIBLE, 0, 0, 0, 0, hwnd, NULL, g_hInst, NULL);
-        g_hActLog  = CreateWindowExW(0, L"EDIT", NULL, es,               0, 0, 0, 0, hwnd, NULL, g_hInst, NULL);
-        SendMessageW(g_hConnLog, WM_SETFONT, (WPARAM)g_hMono, TRUE);
-        SendMessageW(g_hActLog,  WM_SETFONT, (WPARAM)g_hMono, TRUE);
-        SendMessageW(g_hConnLog, EM_SETLIMITTEXT, MAX_LOG_CHARS * 2, 0);
-        SendMessageW(g_hActLog,  EM_SETLIMITTEXT, MAX_LOG_CHARS * 2, 0);
-
-        // Per-tab search box + Clear button, one set per log.
-        DWORD ss = WS_CHILD | ES_AUTOHSCROLL;
-        g_hConnSearch = CreateWindowExW(0, L"EDIT", NULL, ss, 0,0,0,0, hwnd, (HMENU)IDC_CONN_SEARCH, g_hInst, NULL);
-        g_hActSearch  = CreateWindowExW(0, L"EDIT", NULL, ss, 0,0,0,0, hwnd, (HMENU)IDC_ACT_SEARCH,  g_hInst, NULL);
-        g_hConnClear  = CreateWindowExW(0, L"BUTTON", T(S_BTN_CLEARLOGS), WS_CHILD | BS_PUSHBUTTON | WS_TABSTOP, 0,0,0,0, hwnd, (HMENU)IDC_CONN_CLEAR, g_hInst, NULL);
-        g_hActClear   = CreateWindowExW(0, L"BUTTON", T(S_BTN_CLEARLOGS), WS_CHILD | BS_PUSHBUTTON | WS_TABSTOP, 0,0,0,0, hwnd, (HMENU)IDC_ACT_CLEAR,  g_hInst, NULL);
-        SendMessageW(g_hConnSearch, WM_SETFONT, (WPARAM)g_hUi, TRUE);
-        SendMessageW(g_hActSearch,  WM_SETFONT, (WPARAM)g_hUi, TRUE);
-        SendMessageW(g_hConnClear,  WM_SETFONT, (WPARAM)g_hUi, TRUE);
-        SendMessageW(g_hActClear,   WM_SETFONT, (WPARAM)g_hUi, TRUE);
-        SendMessageW(g_hConnSearch, EM_SETCUEBANNER, TRUE, (LPARAM)T(S_SEARCH_CUE));
-        SendMessageW(g_hActSearch,  EM_SETCUEBANNER, TRUE, (LPARAM)T(S_SEARCH_CUE));
-        SetWindowSubclass(g_hConnLog,    ZoomSubclass, 1, (DWORD_PTR)hwnd);
-        SetWindowSubclass(g_hActLog,     ZoomSubclass, 1, (DWORD_PTR)hwnd);
-        SetWindowSubclass(g_hConnSearch, ZoomSubclass, 1, (DWORD_PTR)hwnd);
-        SetWindowSubclass(g_hActSearch,  ZoomSubclass, 1, (DWORD_PTR)hwnd);
-        LogStoreInit(&g_connStore, g_hConnLog);
-        LogStoreInit(&g_actStore,  g_hActLog);
-        SetTimer(hwnd, TIMER_LOG, 200, NULL);   // batch log updates ~5x/sec
-
-        // Menu-bar quick-access icons are drawn on the (non-client) menu bar in WM_NCPAINT;
-        // this is their glyph font. The menu-bar font is used to owner-draw the top-level
-        // items so the menu row can be a bit taller.
-        NONCLIENTMETRICSW ncm; ncm.cbSize = sizeof(ncm);
-        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
-            g_hMenuFont = CreateFontIndirectW(&ncm.lfMenuFont);
-
-        // Dark theme: elevate to immersive dark mode, dark scrollbars on the log edits,
-        // and hover tracking for the owner-drawn tabs.
-        InitDarkMode(hwnd);
-        SetWindowTheme(g_hConnLog, L"DarkMode_Explorer", NULL);
-        SetWindowTheme(g_hActLog,  L"DarkMode_Explorer", NULL);
-        SetWindowTheme(g_hTab,     L"DarkMode_Explorer", NULL);
-        SetWindowSubclass(g_hTab, TabSubProc, 1, 0);
-
-        LayoutMain(hwnd); SelectTab(0);
+        g_hMain = hwnd;
+        g_hMenuFont = CreateFontW(-MulDiv(PB_UI_FONT_PX, g_dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                                  DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        CreateMainControls(hwnd);
+        SetTimer(hwnd, TIMER_LOG, 200, NULL);
         return 0;
     }
-    case WM_SIZE:  LayoutMain(hwnd); DrawMenuBar2(hwnd); return 0;
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED) LayoutMain(hwnd);
+        return 0;
+    case WM_GETMINMAXINFO:
+    {
+        MINMAXINFO* limits = (MINMAXINFO*)lp;
+        limits->ptMinTrackSize.x = MulDiv(520, g_dpi, 96);
+        limits->ptMinTrackSize.y = MulDiv(360, g_dpi, 96);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: DrawMainBackground(hwnd); return 0;
     case WM_MOUSEWHEEL:
         if (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)
         {
@@ -748,14 +528,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         break;
     case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORLISTBOX:
-    case WM_CTLCOLORBTN:
     case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
     {
         HDC dc = (HDC)wp;
-        SetTextColor(dc, C_TEXT);
-        SetBkColor(dc, C_BG);
-        return (LRESULT)g_brBg;
+        HWND control = (HWND)lp;
+        if (control == g_hStatus || control == g_hProfile || control == g_hProxyInfo ||
+            control == g_hFlowCount || control == g_hTrafficRate)
+        {
+            COLORREF statusColor = !g_started ? g_colors->error : g_proxyEnabled ? g_colors->success : g_colors->warning;
+            SetTextColor(dc, control == g_hStatus ? statusColor : g_colors->text);
+            SetBkColor(dc, g_colors->bg);
+            return (LRESULT)g_brBg;
+        }
+        if (control == g_hSearchLabel || control == g_hFlowOnly)
+        {
+            SetTextColor(dc, g_colors->text);
+            SetBkColor(dc, g_colors->panel);
+            return (LRESULT)g_brPanel;
+        }
+        SetTextColor(dc, g_colors->text);
+        SetBkColor(dc, g_colors->field);
+        return (LRESULT)g_brField;
     }
     case WM_MEASUREITEM:
     {
@@ -767,12 +561,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             for (const wchar_t* p = s; p && *p && j < 63; p++) if (*p != L'&') clean[j++] = *p;
             clean[j] = 0;
             HDC dc = GetDC(hwnd);
-            HFONT of = (HFONT)SelectObject(dc, g_hMenuFont ? g_hMenuFont : g_hUi);
+            HFONT of = (HFONT)SelectObject(dc, g_hMenuFont ? g_hMenuFont : GetStockObject(DEFAULT_GUI_FONT));
             SIZE sz = {0}; GetTextExtentPoint32W(dc, clean, j, &sz);
             TEXTMETRICW tm; GetTextMetricsW(dc, &tm);
             SelectObject(dc, of); ReleaseDC(hwnd, dc);
-            mis->itemWidth  = sz.cx + 16;                 // tight, normal-looking padding
-            mis->itemHeight = tm.tmHeight + MENUBAR_EXTRA; // taller row
+            mis->itemWidth = sz.cx + MulDiv(20, g_dpi, 96);
+            mis->itemHeight = tm.tmHeight + MulDiv(10, g_dpi, 96);
             return TRUE;
         }
         break;
@@ -784,44 +578,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
             const wchar_t* txt = (const wchar_t*)d->itemData;
             BOOL hot = (d->itemState & (ODS_SELECTED | ODS_HOTLIGHT)) != 0;
-            FillRect(d->hDC, &d->rcItem, hot ? g_brMenuHot : g_brMenu);
+            FillRect(d->hDC, &d->rcItem, hot ? g_brHot : g_brPanel);
             SetBkMode(d->hDC, TRANSPARENT);
-            SetTextColor(d->hDC, C_TEXT);
-            HFONT of = (HFONT)SelectObject(d->hDC, g_hMenuFont ? g_hMenuFont : g_hUi);
+            SetTextColor(d->hDC, g_colors->text);
+            HFONT of = (HFONT)SelectObject(d->hDC, g_hMenuFont ? g_hMenuFont : GetStockObject(DEFAULT_GUI_FONT));
             UINT f = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
             if (d->itemState & ODS_NOACCEL) f |= DT_HIDEPREFIX;
             DrawTextW(d->hDC, txt ? txt : L"", -1, &d->rcItem, f);
             SelectObject(d->hDC, of);
             return TRUE;
         }
-        if (d->CtlType == ODT_TAB || d->hwndItem == g_hTab)
+        if (d->CtlType == ODT_BUTTON)
         {
-            BOOL sel = (d->itemState & ODS_SELECTED) != 0;
-            BOOL hot = ((int)d->itemID == g_tabHot);
-            FillRect(d->hDC, &d->rcItem, sel ? g_brTabSel : (hot ? g_brTabHot : g_brTab));
-            if (sel)
-            {
-                RECT top = d->rcItem; top.bottom = top.top + 2;
-                FillRect(d->hDC, &top, g_brAccent);
-            }
-            wchar_t txt[64] = {0};
-            TCITEMW ti; ti.mask = TCIF_TEXT; ti.pszText = txt; ti.cchTextMax = 64;
-            TabCtrl_GetItem(g_hTab, d->itemID, &ti);
-            SetBkMode(d->hDC, TRANSPARENT);
-            SetTextColor(d->hDC, sel ? C_TEXT : C_DIM);
-            DrawTextW(d->hDC, txt, -1, &d->rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DrawMainButton(d);
             return TRUE;
         }
-        return 0;
+        break;
     }
     case WM_UAHDRAWMENU:
     {
         UAHMENU* pum = (UAHMENU*)lp;
         MENUBARINFO mbi; mbi.cbSize = sizeof(mbi);
-        GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi);
+        if (!GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi)) break;
         RECT wr; GetWindowRect(hwnd, &wr);
         RECT r = mbi.rcBar; OffsetRect(&r, -wr.left, -wr.top);
-        FillRect(pum->hdc, &r, g_brMenu);
+        FillRect(pum->hdc, &r, g_brPanel);
         return TRUE;
     }
     case WM_UAHDRAWMENUITEM:
@@ -832,10 +613,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         mii.fMask = MIIM_STRING; mii.dwTypeData = txt; mii.cch = 128;
         GetMenuItemInfoW(pmi->um.hmenu, (UINT)pmi->umi.iPosition, TRUE, &mii);
         BOOL hot = (pmi->dis.itemState & (ODS_HOTLIGHT | ODS_SELECTED)) != 0;
-        FillRect(pmi->um.hdc, &pmi->dis.rcItem, hot ? g_brMenuHot : g_brMenu);
+        FillRect(pmi->um.hdc, &pmi->dis.rcItem, hot ? g_brHot : g_brPanel);
         SetBkMode(pmi->um.hdc, TRANSPARENT);
         SetTextColor(pmi->um.hdc,
-                     (pmi->dis.itemState & (ODS_GRAYED | ODS_DISABLED)) ? C_DIM : C_TEXT);
+                     (pmi->dis.itemState & (ODS_GRAYED | ODS_DISABLED)) ? g_colors->dim : g_colors->text);
         DrawTextW(pmi->um.hdc, txt, -1, &pmi->dis.rcItem, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         return TRUE;
     }
@@ -843,43 +624,27 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_NCPAINT:
     {
         LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
-        PaintMenuBottomLine(hwnd);
-        DrawMenuBar2(hwnd);
+        PaintMenuBackground(hwnd);
         return r;
-    }
-    case WM_NCMOUSEMOVE:
-    {
-        RECT wr; GetWindowRect(hwnd, &wr);
-        POINT p = { GET_X_LPARAM(lp) - wr.left, GET_Y_LPARAM(lp) - wr.top };
-        int hot = PtInRect(&g_rcTbSet, p) ? 0 : (PtInRect(&g_rcTbRules, p) ? 1 : -1);
-        if (hot != g_tbHot)
-        {
-            g_tbHot = hot; DrawMenuBar2(hwnd);
-            TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE | TME_NONCLIENT, hwnd, 0 };
-            TrackMouseEvent(&tme);
-        }
-        break;
-    }
-    case WM_NCMOUSELEAVE:
-        if (g_tbHot != -1) { g_tbHot = -1; DrawMenuBar2(hwnd); }
-        break;
-    case WM_NCLBUTTONDOWN:
-    {
-        RECT wr; GetWindowRect(hwnd, &wr);
-        POINT p = { GET_X_LPARAM(lp) - wr.left, GET_Y_LPARAM(lp) - wr.top };
-        if (PtInRect(&g_rcTbSet, p))   { SendMessageW(hwnd, WM_COMMAND, IDM_PROXY_SETTINGS, 0); return 0; }
-        if (PtInRect(&g_rcTbRules, p)) { SendMessageW(hwnd, WM_COMMAND, IDM_PROXY_RULES, 0);    return 0; }
-        break;
     }
     case WM_NOTIFY:
     {
         LPNMHDR nh = (LPNMHDR)lp;
         if (nh->hwndFrom == g_hFlows) return FlowsNotify(lp);
-        if (nh->hwndFrom == g_hTab && nh->code == TCN_SELCHANGE) SelectTab(TabCtrl_GetCurSel(g_hTab));
+        if (nh->hwndFrom == g_hTab && nh->code == TCN_SELCHANGE) SelectTab(CurrentMainPage());
         return 0;
     }
     case WM_TIMER:
-        if (wp == TIMER_FLOWS) { if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) FlowsPollAsync(); return 0; }   // only while the Live Connections tab is open
+        if (wp == TIMER_FLOWS)
+        {
+            if (IsWindowVisible(hwnd) && !IsIconic(hwnd))
+            {
+                FlowsPollAsync();
+                UpdateFlowStatus();
+            }
+            return 0;
+        }
+        if (wp == TIMER_FLOWS_EXPIRE) { FlowsExpireClosed(); return 0; }
         if (wp == TIMER_LOG)
         {
             int processed = LogStoreFlush(&g_connStore) + LogStoreFlush(&g_actStore);
@@ -903,7 +668,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
-    case WM_APP_FLOWS: FlowsOnResult((UINT32)wp); return 0;
+    case WM_APP_FLOWS:
+        FlowsOnResult((UINT32)wp);
+        UpdateFlowStatus();
+        return 0;
     case WM_APP_TRAY:
         if (LOWORD(lp) == WM_LBUTTONDBLCLK) ShowMainWindow(hwnd);
         else if (LOWORD(lp) == WM_RBUTTONUP)
@@ -932,7 +700,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         switch (id)
         {
         case IDC_FLOWS_CLEAR:    FlowsClearClosed(); return 0;
-        case IDM_PROXY_SETTINGS: DialogBoxW(g_hInst, MAKEINTRESOURCEW(IDD_SERVERS), hwnd, ServersDlgProc); return 0;
+        case IDM_PROXY_SETTINGS:
+            DialogBoxW(g_hInst, MAKEINTRESOURCEW(IDD_SERVERS), hwnd, ServersDlgProc);
+            UpdateMainStatus();
+            return 0;
         case IDM_PROXY_RULES:    DialogBoxW(g_hInst, MAKEINTRESOURCEW(IDD_RULES),   hwnd, RulesDlgProc);   return 0;
         case IDM_PROXY_ENABLE:
             g_proxyEnabled = !g_proxyEnabled;
@@ -958,6 +729,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case IDM_ZOOM_IN:    SetZoom(hwnd, g_zoom + 10); return 0;
         case IDM_ZOOM_OUT:   SetZoom(hwnd, g_zoom - 10); return 0;
         case IDM_ZOOM_RESET: SetZoom(hwnd, 100);         return 0;
+        case IDM_THEME_DARK:
+        case IDM_THEME_LIGHT:
+        {
+            BOOL light = id == IDM_THEME_LIGHT;
+            if (light == IsLightTheme() || !SetThemeColors(light)) return 0;
+            ApplyWindowTheme(hwnd);
+            SyncMenuChecks(hwnd);
+            DrawMenuBar(hwnd);
+            RedrawWindow(hwnd, NULL, NULL, RDW_FRAME | RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
+            PB_SetLightTheme(light);
+            return 0;
+        }
         case IDM_LOG_FILTERS:
             if (DialogBoxW(g_hInst, MAKEINTRESOURCEW(IDD_FILTERS), hwnd, FiltersDlgProc))
             {
@@ -981,15 +764,37 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         case IDM_LANG_EN: g_lang = 0; lstrcpynW(g_profile.language, L"en", 8); SaveActive(); RelocalizeUI(hwnd); return 0;
         case IDM_LANG_ZH: g_lang = 1; lstrcpynW(g_profile.language, L"zh", 8); SaveActive(); RelocalizeUI(hwnd); return 0;
-        case IDC_CONN_CLEAR: LogStoreClear(&g_connStore); if (g_api.ClearConnectionLogs) g_api.ClearConnectionLogs(); return 0;
-        case IDC_ACT_CLEAR:  LogStoreClear(&g_actStore); return 0;
-        case IDC_CONN_SEARCH:
-            if (HIWORD(wp) == EN_CHANGE)
-            { GetWindowTextW(g_hConnSearch, g_connStore.filter, 128); LogStoreRebuild(&g_connStore); }
+        case IDC_CLEAR_LOGS:
+            if (CurrentMainPage() != MAIN_CONNECTION_LOG) LogStoreClear(&g_actStore);
+            if (CurrentMainPage() != MAIN_ACTIVITY_LOG)
+            {
+                LogStoreClear(&g_connStore);
+                if (g_api.ClearConnectionLogs) g_api.ClearConnectionLogs();
+            }
             return 0;
+        case IDC_FLOWS_SEARCH:
+        case IDC_FLOWS_ACTIVE:
+            if ((id == IDC_FLOWS_SEARCH && HIWORD(wp) == EN_CHANGE) ||
+                (id == IDC_FLOWS_ACTIVE && HIWORD(wp) == BN_CLICKED))
+            {
+                wchar_t text[128];
+                GetWindowTextW(g_hFlowSearch, text, ARRAYSIZE(text));
+                FlowsSetFilter(text, Button_GetCheck(g_hFlowOnly) == BST_CHECKED);
+            }
+            else if (id == IDC_FLOWS_SEARCH && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS))
+                InvalidateRect(hwnd, &g_rcSearch, FALSE);
+            return 0;
+        case IDC_CONN_SEARCH:
         case IDC_ACT_SEARCH:
             if (HIWORD(wp) == EN_CHANGE)
-            { GetWindowTextW(g_hActSearch, g_actStore.filter, 128); LogStoreRebuild(&g_actStore); }
+            {
+                LogStore* store = id == IDC_CONN_SEARCH ? &g_connStore : &g_actStore;
+                HWND search = id == IDC_CONN_SEARCH ? g_hConnSearch : g_hActSearch;
+                GetWindowTextW(search, store->filter, ARRAYSIZE(store->filter));
+                LogStoreRebuild(store);
+            }
+            else if (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)
+                InvalidateRect(hwnd, &g_rcSearch, FALSE);
             return 0;
         case IDM_PROFILE_NEW:
             if (DialogBoxW(g_hInst, MAKEINTRESOURCEW(IDD_NAME), hwnd, NameDlgProc) && g_nameResult[0])
@@ -1051,23 +856,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        FlowsActivate(hwnd, FALSE);
+        KillTimer(hwnd, TIMER_FLOWS_EXPIRE);
+        FlowsClear();
         if (g_api.Stop) g_api.Stop();
         TrayRemove();
         KillTimer(hwnd, TIMER_LOG);
         LogStoreFree(&g_connStore);    // release buffered + pending log lines + the lock
         LogStoreFree(&g_actStore);
-        if (g_hMono) DeleteObject(g_hMono);
-        if (g_hUi)   DeleteObject(g_hUi);
-        if (g_hIcon) DeleteObject(g_hIcon);
+        for (int i = 0; i < FONT_COUNT; i++) if (g_mainFonts[i]) DeleteObject(g_mainFonts[i]);
         if (g_hMenuFont) DeleteObject(g_hMenuFont);
-        if (g_brBg)     DeleteObject(g_brBg);
-        if (g_brPanel)  DeleteObject(g_brPanel);
-        if (g_brTab)    DeleteObject(g_brTab);
-        if (g_brTabSel) DeleteObject(g_brTabSel);
-        if (g_brTabHot) DeleteObject(g_brTabHot);
-        if (g_brAccent) DeleteObject(g_brAccent);
-        if (g_brMenu)   DeleteObject(g_brMenu);
-        if (g_brMenuHot)DeleteObject(g_brMenuHot);
+        FreeThemeBrushes();
         PostQuitMessage(0);
         return 0;
     }
@@ -1178,7 +977,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     g_startup     = StartupIsEnabled();
     ApplyFilterSnapshot();
 
-    CreateDarkBrushes();   // needed for the window class background below
+    BOOL light = PB_GetLightTheme();
+    if (!(light ? SetThemeColors(TRUE) : CreateDarkBrushes())) return 1;
 
     WNDCLASSEXW wc; ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
@@ -1187,14 +987,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     wc.hIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
     wc.hIconSm = wc.hIcon;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = g_brBg;
     wc.lpszClassName = WND_CLASS;
     wc.lpszMenuName = NULL;   // menu is built programmatically (localizable)
     if (!RegisterClassExW(&wc)) return 1;
 
-    // Default window size scales with the system DPI (1200x820 at 100%) but never exceeds the
-    // work area, so it is not a postage stamp on a 3072x1920 screen or off-screen on a small one.
-    int winW = MulDiv(1200, g_dpi, 96), winH = MulDiv(820, g_dpi, 96);
+    // 按截图的可见尺寸启动，补上两侧和底部的系统调整边框。
+    int padding = GetSystemMetrics(SM_CXPADDEDBORDER);
+    int winW = MulDiv(744, g_dpi, 96) + 2 * (GetSystemMetrics(SM_CXSIZEFRAME) + padding);
+    int winH = MulDiv(600, g_dpi, 96) + GetSystemMetrics(SM_CYSIZEFRAME) + padding;
     {
         RECT wa;
         if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0))
@@ -1204,7 +1004,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
             if (winH > maxH) winH = maxH;
         }
     }
-    g_hMain = CreateWindowExW(0, WND_CLASS, APP_TITLE, WS_OVERLAPPEDWINDOW,
+    g_hMain = CreateWindowExW(0, WND_CLASS, APP_TITLE, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                               CW_USEDEFAULT, CW_USEDEFAULT, winW, winH, NULL, NULL, hInst, NULL);
     if (!g_hMain) return 1;
 
@@ -1241,9 +1041,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     g_started = g_api.Start();
     if (g_started) { ApplyRules(); LogStoreAdd(&g_actStore, T(S_STARTED)); }
     else LogStoreAdd(&g_actStore, T(S_STARTFAIL));
+    UpdateMainStatus();
 
     if (startMinimized) ShowWindow(g_hMain, SW_HIDE);   // launched by the logon task
-    else { ShowWindow(g_hMain, show); UpdateWindow(g_hMain); }
+    else
+    {
+        SelectTab(g_started ? MAIN_LIVE : MAIN_ACTIVITY_LOG);
+        ShowWindow(g_hMain, show);
+        UpdateWindow(g_hMain);
+    }
 
     // Silent update check on startup (opt-out via the notification's "Don't Ask Again").
     if (PB_GetCheckUpdates()) UpdStartCheck(g_hMain, FALSE);

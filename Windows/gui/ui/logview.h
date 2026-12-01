@@ -11,6 +11,18 @@ static void GetTimePrefix(wchar_t* buf, int cch)
     _snwprintf_s(buf, cch, _TRUNCATE, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
 }
 
+static void LogResetEdit(HWND edit)
+{
+    SetWindowTextW(edit, L"");
+    PARAFORMAT2 format = {0};
+    format.cbSize = sizeof(format);
+    format.dwMask = PFM_LINESPACING;
+    format.bLineSpacingRule = 5;
+    format.dyLineSpacing = 24; // 每 20 单位为一倍行距。
+    SendMessageW(edit, EM_SETPARAFORMAT, 0, (LPARAM)&format);
+    ApplyLogEditColors(edit);
+}
+
 static void AppendToEdit(HWND edit, const wchar_t* line)
 {
     int len = GetWindowTextLengthW(edit);
@@ -22,6 +34,7 @@ static void AppendToEdit(HWND edit, const wchar_t* line)
     }
     SendMessageW(edit, EM_SETSEL, len, len);
     SendMessageW(edit, EM_REPLACESEL, FALSE, (LPARAM)line);
+    SendMessageW(edit, EM_SCROLLCARET, 0, 0);
 }
 
 // Case-insensitive substring test (avoids a shlwapi dependency).
@@ -117,12 +130,12 @@ static void LogStoreAdd(LogStore* s, const wchar_t* line)
     {
         for (int i = 0; i < s->count; i++) free(s->lines[i]);
         s->count = 0;
-        SetWindowTextW(s->edit, L"");
+        LogResetEdit(s->edit);
     }
 }
 static void LogStoreRebuild(LogStore* s)          // re-render the edit for the current filter
 {
-    SetWindowTextW(s->edit, L"");
+    LogResetEdit(s->edit);
     for (int i = 0; i < s->count; i++)
         if (LogLineMatches(s, s->lines[i])) AppendToEdit(s->edit, s->lines[i]);
 }
@@ -134,7 +147,7 @@ static void LogStoreClear(LogStore* s)
     for (int i = 0; i < s->pendCount; i++) free(s->pend[i]);
     s->pendCount = 0;
     LeaveCriticalSection(&s->lock);
-    SetWindowTextW(s->edit, L"");
+    LogResetEdit(s->edit);
 }
 // logs add approx 40 60% memory usage on load as proxybridge use pacekt not connections, too much overload
 // thanks to claude 4.8 ops flagging and fixing it - memory usage reduced:
@@ -147,6 +160,7 @@ static void LogStoreInit(LogStore* s, HWND edit)
 {
     s->edit = edit;
     InitializeCriticalSection(&s->lock);
+    LogResetEdit(edit);
 }
 // Native callback thread: takes ownership of `line`. Bounded - drops on overload so a burst
 // of connections (e.g. a speed test) can't balloon memory or back up a message queue.
@@ -192,7 +206,7 @@ static int LogStoreFlush(LogStore* s)
     {
         for (int i = 0; i < s->count; i++) free(s->lines[i]);
         s->count = 0;
-        SetWindowTextW(s->edit, L"");
+        LogResetEdit(s->edit);
     }
     return n;
 }

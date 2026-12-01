@@ -6,9 +6,8 @@
 #ifndef PB_UI_DIALOGS_H
 #define PB_UI_DIALOGS_H
 
-// Subclass a ListView to (a) dark-theme its header via custom draw - it stays light
-// otherwise - and (b) the header's empty right-hand area gets filled dark too.
-static LRESULT CALLBACK ListDarkSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
+// 表头及其右侧空白处使用当前主题的背景色。
+static LRESULT CALLBACK ListHeaderProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
 {
     (void)id; (void)ref;
     if (m == WM_NOTIFY)
@@ -17,23 +16,25 @@ static LRESULT CALLBACK ListDarkSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT
         if (nh->code == NM_CUSTOMDRAW && nh->hwndFrom == ListView_GetHeader(h))
         {
             NMCUSTOMDRAW* cd = (NMCUSTOMDRAW*)l;
+            HBRUSH background = h == g_hFlows ? g_brBg : g_brPanel;
             switch (cd->dwDrawStage)
             {
             case CDDS_PREPAINT:
-                FillRect(cd->hdc, &cd->rc, g_brPanel);
+                FillRect(cd->hdc, &cd->rc, background);
                 return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
             case CDDS_ITEMPREPAINT:
             {
                 wchar_t txt[64] = {0};
                 HDITEMW hi; hi.mask = HDI_TEXT; hi.pszText = txt; hi.cchTextMax = 64;
                 Header_GetItem(nh->hwndFrom, (int)cd->dwItemSpec, &hi);
-                FillRect(cd->hdc, &cd->rc, g_brPanel);
+                FillRect(cd->hdc, &cd->rc, background);
                 SetBkMode(cd->hdc, TRANSPARENT);
-                SetTextColor(cd->hdc, C_TEXT);
+                SetTextColor(cd->hdc, g_colors->text);
                 RECT tr = cd->rc; tr.left += 6; tr.right -= 4;
                 DrawTextW(cd->hdc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 RECT ln = { cd->rc.right - 1, cd->rc.top, cd->rc.right, cd->rc.bottom };
-                FillRect(cd->hdc, &ln, g_brBg);   // subtle column divider
+                SetDCBrushColor(cd->hdc, g_colors->border);
+                FillRect(cd->hdc, &ln, (HBRUSH)GetStockObject(DC_BRUSH));
                 return CDRF_SKIPDEFAULT;
             }
             case CDDS_POSTPAINT:
@@ -44,12 +45,12 @@ static LRESULT CALLBACK ListDarkSubProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT
                 HWND hdr = nh->hwndFrom;
                 int n = Header_GetItemCount(hdr);
                 RECT last = {0, 0, 0, 0};
-                if (n > 0) Header_GetItemRect(hdr, n - 1, &last);
+                if (n > 0) Header_GetItemRect(hdr, Header_OrderToIndex(hdr, n - 1), &last);
                 RECT hr; GetClientRect(hdr, &hr);
                 if (hr.right > last.right)
                 {
                     RECT fill = { last.right, hr.top, hr.right, hr.bottom };
-                    FillRect(cd->hdc, &fill, g_brPanel);
+                    FillRect(cd->hdc, &fill, background);
                 }
                 return CDRF_DODEFAULT;
             }
@@ -82,16 +83,14 @@ static void FillColumns(HWND lv, int count)
     }
 }
 
-// Dark-theme a report ListView: full-row select + double buffer (+ any extra ex-styles),
-// dark colours, dark-drawn header. Columns/FillColumns are added by the caller.
-static void DarkListView(HWND lv, DWORD extraExStyle)
+// 列表使用整行选中、双缓冲和统一配色的表头。
+static void StyleListView(HWND lv, DWORD extraExStyle)
 {
     ListView_SetExtendedListViewStyle(lv, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | extraExStyle);
-    SetWindowTheme(lv, L"DarkMode_Explorer", NULL);
-    ListView_SetBkColor(lv, C_PANEL);
-    ListView_SetTextBkColor(lv, C_PANEL);
-    ListView_SetTextColor(lv, C_TEXT);
-    SetWindowSubclass(lv, ListDarkSubProc, 3, 0);
+    ApplyListTheme(lv);
+    HFONT font = (HFONT)SendMessageW(GetParent(lv), WM_GETFONT, 0, 0);
+    if (font) SendMessageW(ListView_GetHeader(lv), WM_SETFONT, (WPARAM)font, FALSE);
+    SetWindowSubclass(lv, ListHeaderProc, 3, 0);
 }
 
 // Proxy Servers
@@ -100,7 +99,7 @@ static void DarkListView(HWND lv, DWORD extraExStyle)
 
 static void InitServerList(HWND lv)
 {
-    DarkListView(lv, 0);
+    StyleListView(lv, 0);
     struct { int s; int w; } cols[] = { {S_COL_NAME, 130}, {S_COL_ADDR, 160}, {S_COL_PORTS, 60}, {S_COL_TYPE, 80} };
     LVCOLUMNW c; c.mask = LVCF_TEXT | LVCF_WIDTH;
     for (int i = 0; i < 4; i++) { c.pszText = (LPWSTR)T(cols[i].s); c.cx = cols[i].w; ListView_InsertColumn(lv, i, &c); }
@@ -158,10 +157,10 @@ INT_PTR CALLBACK ServerEditDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         CheckDlgButton(dlg, IDC_SE_AUTH, hasAuth ? BST_CHECKED : BST_UNCHECKED);
         EnableWindow(GetDlgItem(dlg, IDC_SE_USER), hasAuth);
         EnableWindow(GetDlgItem(dlg, IDC_SE_PASS), hasAuth);
-        InitDarkMode(dlg);
+        ApplyWindowTheme(dlg);
         return TRUE;
     }
-    PB_DARK_CTLCOLORS;
+    PB_THEME_CTLCOLORS;
     case WM_COMMAND:
         switch (LOWORD(wp))
         {
@@ -258,11 +257,11 @@ INT_PTR CALLBACK CheckerDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetDlgItemTextW(dlg, IDC_CK_HOST, L"www.google.com");
         SetDlgItemInt(dlg, IDC_CK_PORT, 80, FALSE);
         SendDlgItemMessageW(dlg, IDC_CK_LOG, WM_SETFONT,
-                            (WPARAM)(g_hMono ? g_hMono : (HFONT)GetStockObject(ANSI_FIXED_FONT)), TRUE);
-        InitDarkMode(dlg);
+                            (WPARAM)(g_mainFonts[FONT_LOG] ? g_mainFonts[FONT_LOG] : (HFONT)GetStockObject(ANSI_FIXED_FONT)), TRUE);
+        ApplyWindowTheme(dlg);
         CheckerStart(dlg);
         return TRUE;
-    PB_DARK_CTLCOLORS;
+    PB_THEME_CTLCOLORS;
     case WM_APP_TESTLINE:
     {
         wchar_t* w = (wchar_t*)lp;
@@ -299,14 +298,14 @@ INT_PTR CALLBACK ServersDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetDlgItemTextW(dlg, IDC_SV_REMOVE, T(S_BTN_REMOVE));
         SetDlgItemTextW(dlg, IDC_SV_CHECK,  T(S_BTN_CHECK));
         SetDlgItemTextW(dlg, IDCANCEL,      T(S_BTN_CLOSE));
-        InitDarkMode(dlg);
+        ApplyWindowTheme(dlg);
         InitServerList(GetDlgItem(dlg, IDC_SV_LIST));
         RefreshServerList(GetDlgItem(dlg, IDC_SV_LIST));
         return TRUE;
     case WM_SIZE:
         FillColumns(GetDlgItem(dlg, IDC_SV_LIST), 4);
         return FALSE;
-    PB_DARK_CTLCOLORS;
+    PB_THEME_CTLCOLORS;
     case WM_NOTIFY:
     {
         LPNMHDR nh = (LPNMHDR)lp;
@@ -460,14 +459,13 @@ static void SelectRuleIndex(HWND lv, int idx)
 static void InitRulesList(HWND lv)
 {
     // Checkboxes give the enable/disable toggle in the first column.
-    DarkListView(lv, LVS_EX_CHECKBOXES);
+    StyleListView(lv, LVS_EX_CHECKBOXES);
     struct { int s; int w; } cols[] = {
         {S_COL_ON, 36}, {S_COL_NAME, 130}, {S_COL_APPS, 160}, {S_COL_HOSTS, 200}, {S_COL_PORTS, 60},
         {S_COL_PROTO, 55}, {S_COL_ACTION, 65}, {S_COL_CFG, 190}
     };
     LVCOLUMNW c; c.mask = LVCF_TEXT | LVCF_WIDTH;
     for (int i = 0; i < 8; i++) { c.pszText = (LPWSTR)T(cols[i].s); c.cx = cols[i].w; ListView_InsertColumn(lv, i, &c); }
-    SetWindowSubclass(lv, ListDarkSubProc, 3, 0);
     FillColumns(lv, 8);
 }
 
@@ -842,16 +840,16 @@ INT_PTR CALLBACK ProcPickDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetDlgItemTextW(dlg, IDCANCEL,        T(S_BTN_CANCEL));
         SendDlgItemMessageW(dlg, IDC_PP_SEARCH, EM_LIMITTEXT, 255, 0);
         SendDlgItemMessageW(dlg, IDC_PP_SEARCH, EM_SETCUEBANNER, TRUE, (LPARAM)T(S_PP_SEARCH));
-        InitDarkMode(dlg);
+        ApplyWindowTheme(dlg);
         HWND lv = GetDlgItem(dlg, IDC_PP_LIST);
-        DarkListView(lv, 0);
+        StyleListView(lv, 0);
         struct { int s; int w; } cols[] = { {S_PP_COL_NAME, 150}, {S_PP_COL_PID, 80}, {S_PP_COL_PATH, 380} };
         LVCOLUMNW c; c.mask = LVCF_TEXT | LVCF_WIDTH;
         for (int i = 0; i < 3; i++) { c.pszText = (LPWSTR)T(cols[i].s); c.cx = cols[i].w; ListView_InsertColumn(lv, i, &c); }
         PPReload(dlg, st);
         return TRUE;
     }
-    PB_DARK_CTLCOLORS;
+    PB_THEME_CTLCOLORS;
     case WM_NOTIFY:
     {
         LPNMHDR nh = (LPNMHDR)lp;
@@ -971,7 +969,7 @@ INT_PTR CALLBACK RuleEditDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         CheckDlgButton(dlg, IDC_RE_ENABLED, r->enabled ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dlg, IDC_RE_LOCALHOST, r->localhost ? BST_CHECKED : BST_UNCHECKED);
         RuleSyncLocalhostVisibility(dlg);
-        InitDarkMode(dlg);
+        ApplyWindowTheme(dlg);
         return TRUE;
     }
     case WM_CTLCOLORDLG:
@@ -983,11 +981,11 @@ INT_PTR CALLBACK RuleEditDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
     {
         HDC dc = (HDC)wp;
         int id = GetDlgCtrlID((HWND)lp);
-        SetBkColor(dc, C_BG);
-        if (id == IDC_RE_UDPNOTE) SetTextColor(dc, C_WARN);
+        SetBkColor(dc, g_colors->bg);
+        if (id == IDC_RE_UDPNOTE) SetTextColor(dc, g_colors->warning);
         else if (id == IDC_RE_EX_APPS || id == IDC_RE_EX_HOSTS ||
-                 id == IDC_RE_EX_PORTS || id == IDC_RE_EX_LOCAL) SetTextColor(dc, C_DIM);
-        else SetTextColor(dc, C_TEXT);
+                 id == IDC_RE_EX_PORTS || id == IDC_RE_EX_LOCAL) SetTextColor(dc, g_colors->dim);
+        else SetTextColor(dc, g_colors->text);
         return (INT_PTR)g_brBg;
     }
     case WM_COMMAND:
@@ -1085,7 +1083,7 @@ INT_PTR CALLBACK RulesDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetDlgItemTextW(dlg, IDC_RL_HINT,   T(S_RULES_HINT));
         SetDlgItemTextW(dlg, IDCANCEL,      T(S_BTN_CLOSE));
         SetDlgItemTextW(dlg, IDC_RL_CLEAR,  L"\x2715");             // multiplication X
-        InitDarkMode(dlg);
+        ApplyWindowTheme(dlg);
         InitRulesList(GetDlgItem(dlg, IDC_RL_LIST));
         g_rlWordN = 0; g_rlMapN = 0;                                  // always open with the full list
         SendDlgItemMessageW(dlg, IDC_RL_SEARCH, EM_LIMITTEXT, 255, 0);
@@ -1097,7 +1095,7 @@ INT_PTR CALLBACK RulesDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         FillColumns(GetDlgItem(dlg, IDC_RL_LIST), 8);
         return FALSE;
-    PB_DARK_CTLCOLORS;
+    PB_THEME_CTLCOLORS;
     case WM_NOTIFY:
     {
         LPNMHDR nh = (LPNMHDR)lp;
@@ -1240,10 +1238,10 @@ INT_PTR CALLBACK FilterEditDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         int ai = 0; if (!_wcsicmp(f->action, L"Direct")) ai = 1; else if (!_wcsicmp(f->action, L"Proxy")) ai = 2; else if (!_wcsicmp(f->action, L"Blocked")) ai = 3;
         SendMessageW(pr, CB_SETCURSEL, pi, 0);
         SendMessageW(ac, CB_SETCURSEL, ai, 0);
-        InitDarkMode(dlg);
+        ApplyWindowTheme(dlg);
         return TRUE;
     }
-    PB_DARK_CTLCOLORS;
+    PB_THEME_CTLCOLORS;
     case WM_COMMAND:
         switch (LOWORD(wp))
         {
@@ -1271,13 +1269,12 @@ INT_PTR CALLBACK FilterEditDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
 
 static void InitFilterList(HWND lv)
 {
-    DarkListView(lv, 0);
+    StyleListView(lv, 0);
     struct { int s; int w; } cols[] = {
         {S_COL_MODE, 70}, {S_COL_PROC, 150}, {S_COL_IP, 110}, {S_COL_PORTS, 70}, {S_COL_PROTO, 70}, {S_COL_ACTION, 90}
     };
     LVCOLUMNW c; c.mask = LVCF_TEXT | LVCF_WIDTH;
     for (int i = 0; i < 6; i++) { c.pszText = (LPWSTR)T(cols[i].s); c.cx = cols[i].w; ListView_InsertColumn(lv, i, &c); }
-    SetWindowSubclass(lv, ListDarkSubProc, 3, 0);
     FillColumns(lv, 6);
 }
 static void RefreshFilterList(HWND lv)
@@ -1307,11 +1304,11 @@ INT_PTR CALLBACK FiltersDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetDlgItemTextW(dlg, IDC_FL_EDIT,   T(S_BTN_EDITDOTS));
         SetDlgItemTextW(dlg, IDC_FL_REMOVE, T(S_BTN_REMOVE));
         SetDlgItemTextW(dlg, IDCANCEL,      T(S_BTN_CLOSE));
-        InitDarkMode(dlg);
+        ApplyWindowTheme(dlg);
         InitFilterList(GetDlgItem(dlg, IDC_FL_LIST));
         RefreshFilterList(GetDlgItem(dlg, IDC_FL_LIST));
         return TRUE;
-    PB_DARK_CTLCOLORS;
+    PB_THEME_CTLCOLORS;
     case WM_NOTIFY:
     {
         LPNMHDR nh = (LPNMHDR)lp;
@@ -1368,10 +1365,10 @@ INT_PTR CALLBACK NameDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetDlgItemTextW(dlg, IDC_NAME_PROMPT, T(S_L_PROFNAME));
         SetDlgItemTextW(dlg, IDOK, T(S_BTN_OK));
         SetDlgItemTextW(dlg, IDCANCEL, T(S_BTN_CANCEL));
-        InitDarkMode(dlg);
+        ApplyWindowTheme(dlg);
         SetFocus(GetDlgItem(dlg, IDC_NAME_EDIT));
         return FALSE;
-    PB_DARK_CTLCOLORS;
+    PB_THEME_CTLCOLORS;
     case WM_COMMAND:
         if (LOWORD(wp) == IDOK) { GetDlgItemTextW(dlg, IDC_NAME_EDIT, g_nameResult, PB_NAME_MAX); EndDialog(dlg, 1); return TRUE; }
         if (LOWORD(wp) == IDCANCEL) { g_nameResult[0] = 0; EndDialog(dlg, 0); return TRUE; }
@@ -1407,11 +1404,12 @@ INT_PTR CALLBACK AboutDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
         SetDlgItemTextW(dlg, IDC_AB_LICENSE, T(S_AB_LICENSE));
         SetDlgItemTextW(dlg, IDCANCEL,       T(S_BTN_CLOSE));
         if (!s_titleFont)
-            s_titleFont = CreateFontW(-34, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+            s_titleFont = CreateFontW(-MulDiv(PB_UI_FONT_PX * 3, g_dpi, 192), 0, 0, 0,
+                                      FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
                                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                       DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        SendDlgItemMessageW(dlg, IDC_AB_TITLE, WM_SETFONT, (WPARAM)s_titleFont, TRUE);
-        InitDarkMode(dlg);
+        if (s_titleFont) SendDlgItemMessageW(dlg, IDC_AB_TITLE, WM_SETFONT, (WPARAM)s_titleFont, TRUE);
+        ApplyWindowTheme(dlg);
         AboutCenterLink(dlg, IDC_AB_WEB);
         AboutCenterLink(dlg, IDC_AB_GITHUB);
         return TRUE;
@@ -1421,8 +1419,8 @@ INT_PTR CALLBACK AboutDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp)
     {
         HDC dc = (HDC)wp;
         int id = GetDlgCtrlID((HWND)lp);
-        SetBkColor(dc, C_BG);
-        SetTextColor(dc, id == IDC_AB_TITLE ? C_ACCENT : (id == IDC_AB_DESC || id == 0 ? C_TEXT : C_DIM));
+        SetBkColor(dc, g_colors->bg);
+        SetTextColor(dc, id == IDC_AB_TITLE ? g_colors->accent : (id == IDC_AB_DESC || id == 0 ? g_colors->text : g_colors->dim));
         return (INT_PTR)g_brBg;
     }
     case WM_NOTIFY:

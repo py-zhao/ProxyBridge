@@ -117,7 +117,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     /* 6. Live Connections tab */
     g_api.GetFlows = StubGetFlows;
     { TCITEMW ti; wchar_t tx[64]; ti.mask = TCIF_TEXT; ti.pszText = tx; ti.cchTextMax = 64;
-      BOOL gi = TabCtrl_GetItem(g_hTab, 2, &ti); CHECK(TabCtrl_GetItemCount(g_hTab) == 3 && gi && !wcscmp(tx, L"Live Connections")); }
+      BOOL gi = TabCtrl_GetItem(g_hTab, MainTabIndex(MAIN_LIVE), &ti); CHECK(TabCtrl_GetItemCount(g_hTab) == 3 && gi && !wcscmp(tx, L"Live Connections")); }
     CHECK(g_hFlows != NULL && !IsWindowVisible(g_hFlows) && g_fl == NULL && g_flSnap == NULL);          /* nothing is polled or held until opened */
     ShowWindow(g_hMain, SW_SHOWNOACTIVATE);
     g_stubN = 0;
@@ -140,16 +140,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
       FlowText(&g_fl[r], 1, now, t, 128); CHECK(!wcscmp(t, L"example.com:443"));
       FlowText(&g_fl[r], 2, now, t, 128); CHECK(!wcscmp(t, L"TCP"));
       FlowText(&g_fl[r], 3, now, t, 128); CHECK(!wcscmp(t, L"1:05"));
-      FlowText(&g_fl[r], 4, now, t, 128); CHECK(!wcscmp(t, L"Browsers : Burp (SOCKS5 127.0.0.1:1080)"));
-      FlowRuleProxy(0, 5, t, 128);  CHECK(!wcscmp(t, L"Burp (SOCKS5 127.0.0.1:1080)"));                      /* the engine did not say which rule */
-      FlowRuleProxy(55, 5, t, 128); CHECK(!wcscmp(t, L"Burp (SOCKS5 127.0.0.1:1080)"));                     /* a rule that is gone from the profile */
-      FlowRuleProxy(21, 0, t, 128); CHECK(!wcscmp(t, L"Browsers : Burp (SOCKS5 127.0.0.1:1080)"));          /* proxy id 0 = the first proxy */
+      FlowText(&g_fl[r], FLOW_COL_RULE, now, t, 128); CHECK(!wcscmp(t, L"Browsers"));
+      FlowText(&g_fl[r], FLOW_COL_PROXY, now, t, 128); CHECK(!wcscmp(t, L"Burp"));
+      FlowRuleText(0, t, 128);  CHECK(!wcscmp(t, L"\x2014"));
+      FlowRuleText(55, t, 128); CHECK(!wcscmp(t, L"\x2014"));
+      FlowProxyText(0, t, 128); CHECK(!wcscmp(t, L"Burp"));
       FlowText(&g_fl[r], 5, now, t, 128); CHECK(!wcscmp(t, L"2.0 KB"));
       FlowText(&g_fl[r], 6, now, t, 128); CHECK(!wcscmp(t, L"5.0 MB"));
       for (int i = 0; i < g_flN; i++)
       {
           if (g_fl[i].id == 12) { FlowText(&g_fl[i], 2, now, t, 128); CHECK(!wcscmp(t, L"UDP")); FlowText(&g_fl[i], 3, now, t, 128); CHECK(!wcscmp(t, L"0:00")); FlowText(&g_fl[i], 6, now, t, 128); CHECK(!wcscmp(t, L"900 B")); }
-          if (g_fl[i].id == 13) { FlowText(&g_fl[i], 0, now, t, 128); CHECK(!wcscmp(t, L"PID 9")); FlowText(&g_fl[i], 1, now, t, 128); CHECK(!wcscmp(t, L"[2606:4700::1111]:443")); FlowText(&g_fl[i], 4, now, t, 128); CHECK(!wcscmp(t, L"#99")); }
+          if (g_fl[i].id == 13) { FlowText(&g_fl[i], 0, now, t, 128); CHECK(!wcscmp(t, L"PID 9")); FlowText(&g_fl[i], 1, now, t, 128); CHECK(!wcscmp(t, L"[2606:4700::1111]:443")); FlowText(&g_fl[i], FLOW_COL_PROXY, now, t, 128); CHECK(!wcscmp(t, L"#99")); }
       }
 
       /* the list control asks for text on demand (virtual list: it keeps no text itself) */
@@ -181,17 +182,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
       { int vi = -1; for (int i = 0; i < g_flN; i++) if (g_flView[i] == r) vi = i;
         NMLVCUSTOMDRAW cd; ZeroMemory(&cd, sizeof cd);
         cd.nmcd.hdr.hwndFrom = g_hFlows; cd.nmcd.hdr.idFrom = IDC_FLOWS; cd.nmcd.hdr.code = NM_CUSTOMDRAW;
-        cd.nmcd.dwDrawStage = CDDS_PREPAINT; CHECK(SendMessageW(g_hMain, WM_NOTIFY, IDC_FLOWS, (LPARAM)&cd) == CDRF_NOTIFYITEMDRAW);
+        cd.nmcd.dwDrawStage = CDDS_PREPAINT; CHECK(SendMessageW(g_hMain, WM_NOTIFY, IDC_FLOWS, (LPARAM)&cd) == (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT));
         cd.nmcd.dwDrawStage = CDDS_ITEMPREPAINT; cd.nmcd.dwItemSpec = (DWORD_PTR)vi; cd.clrText = RGB(1, 2, 3);
-        SendMessageW(g_hMain, WM_NOTIFY, IDC_FLOWS, (LPARAM)&cd); CHECK(cd.clrText == RGB(128, 128, 128));   /* finished: grey */
+        SendMessageW(g_hMain, WM_NOTIFY, IDC_FLOWS, (LPARAM)&cd); CHECK(cd.clrText == g_colors->dim);
         cd.nmcd.dwItemSpec = (DWORD_PTR)((vi + 1) % g_flN); cd.clrText = RGB(1, 2, 3);
         SendMessageW(g_hMain, WM_NOTIFY, IDC_FLOWS, (LPARAM)&cd); CHECK(cd.clrText == RGB(1, 2, 3)); }       /* live rows keep the theme colour */
-      FlowsApply(keep, 2, FALSE, now + 3600000);                                                        /* an hour later: still there */
+      FlowsApply(keep, 2, FALSE, now + 2000 + FLOW_CLOSED_MS - 1);
       CHECK(g_flN == 3 && g_fl[r].id == 11 && g_fl[r].closedAt == now + 2000);
       SendMessageW(g_hMain, WM_COMMAND, MAKEWPARAM(IDC_FLOWS_CLEAR, BN_CLICKED), (LPARAM)g_hFlowsClear);   /* Clear closed */
       CHECK(g_flN == 2 && ListView_GetItemCount(g_hFlows) == 2);
       for (int i = 0; i < g_flN; i++) CHECK(g_fl[i].id != 11 && g_fl[i].closedAt == 0);                 /* live rows stay */
-      now += 3600000;
+      now += 2000 + FLOW_CLOSED_MS;
 
       /* a truncated snapshot (more flows than were returned) never marks the missing ones as finished */
       PBFlow only[1]; only[0] = s[1];
@@ -230,15 +231,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, PWSTR cmd, int show)
     /* the column titles follow the language */
     SendMessageW(g_hMain, WM_COMMAND, MAKEWPARAM(IDM_LANG_ZH, 0), 0);
     { TCITEMW ti; wchar_t tx[64]; ti.mask = TCIF_TEXT; ti.pszText = tx; ti.cchTextMax = 64;
-      CHECK(TabCtrl_GetItem(g_hTab, 2, &ti) && !wcscmp(tx, T(S_TAB_FLOWS)) && wcscmp(tx, L"Live Connections") != 0);
+      CHECK(TabCtrl_GetItem(g_hTab, MainTabIndex(MAIN_LIVE), &ti) && !wcscmp(tx, T(S_TAB_FLOWS)) && wcscmp(tx, L"Live Connections") != 0);
       HWND hd = ListView_GetHeader(g_hFlows); HDITEMW hi; wchar_t col[64]; hi.mask = HDI_TEXT; hi.pszText = col; hi.cchTextMax = 64;
       CHECK(Header_GetItem(hd, 0, &hi) && !wcscmp(col, T(S_FL_COL_APP))); }
     SendMessageW(g_hMain, WM_COMMAND, MAKEWPARAM(IDM_LANG_EN, 0), 0);
 
-    /* leaving the tab stops polling and frees the snapshot buffer; the rows are kept, everything marked finished */
+    /* 切换标签停掉轮询，保留上次确认的连接状态。 */
+    ULONGLONG lastClosed = g_flN ? g_fl[0].closedAt : 0;
     SelectTab(0);
     CHECK(!IsWindowVisible(g_hFlows) && !IsWindowVisible(g_hFlowsClear) && g_flSnap == NULL && g_flN > 0);
-    for (int i = 0; i < g_flN; i++) CHECK(g_fl[i].closedAt != 0);
+    CHECK(g_fl[0].closedAt == lastClosed);
     { UINT64 id0 = g_fl[0].id; PBFlow one; MkFlow(&one, id0, 5, "back.exe", "h", 1, 0, 0, 1000, 1, 1, 1); memcpy(g_stubFlows, &one, sizeof one); g_stubN = 1;
       SelectTab(2); PumpFlows();                                                                       /* coming back: a connection still running is live again */
       int alive = 0; for (int i = 0; i < g_flN; i++) alive += g_fl[i].closedAt == 0; CHECK(alive == 1 && IsWindowVisible(g_hFlowsClear));

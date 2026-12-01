@@ -13,6 +13,8 @@
 #define PB_VER_STRW  L"4.3.0"    // wide, for the C/About UI
 
 #define IDI_APPICON                 101
+#define PB_UI_FONT_PT                9
+#define PB_UI_FONT_PX                (PB_UI_FONT_PT * 4 / 3)
 
 // Menu
 #define IDR_MAINMENU                200
@@ -28,6 +30,8 @@
 #define IDM_ZOOM_RESET              225
 #define IDM_PROXY_ENABLE            226   // main on/off switch
 #define IDM_SET_LOGALL              227   // log every connection (no de-duplication)
+#define IDM_THEME_DARK              228
+#define IDM_THEME_LIGHT             229
 #define IDM_PROFILE_RENAME          244
 
 // Log Filters (list) dialog

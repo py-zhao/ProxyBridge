@@ -1,5 +1,15 @@
 #include "pb_internal.h"
 
+static volatile LONG64 g_trafficSent, g_trafficReceived;
+
+PROXYBRIDGE_API BOOL ProxyBridge_GetTrafficTotals(UINT64 *sent, UINT64 *received)
+{
+    if (!sent || !received) return FALSE;
+    *sent = (UINT64)InterlockedCompareExchange64(&g_trafficSent, 0, 0);
+    *received = (UINT64)InterlockedCompareExchange64(&g_trafficReceived, 0, 0);
+    return TRUE;
+}
+
 // Relay: TCP/UDP relay servers and per-connection worker threads.
 
 DWORD WINAPI udp_relay_server(LPVOID arg)
@@ -215,11 +225,12 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
                         // lose at most one packet during a proxy reconnect event.
                         if (establish_udp_associate_for_config(cfg))
                         {
-                            sendto(cfg->udp_send_sock, (char*)send_buf, 10 + recv_len, 0,
+                            sent = sendto(cfg->udp_send_sock, (char*)send_buf, 10 + recv_len, 0,
                                    (struct sockaddr *)&cfg->udp_relay_addr, sizeof(cfg->udp_relay_addr));
                         }
                         assoc_replaced = 1;   // sockets replaced - read_fds is stale
                     }
+                    if (sent > 10) InterlockedExchangeAdd64(&g_trafficSent, sent - 10);
                 }
             }
         }
@@ -317,6 +328,7 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
                                (struct sockaddr*)&target_addr, sizeof(target_addr));
                         if (fwd == SOCKET_ERROR)
                             log_message("[UDP RELAY] sendto client port %d failed: %d", target_port, WSAGetLastError());
+                        else InterlockedExchangeAdd64(&g_trafficReceived, fwd);
                     }
                     else
                     {
@@ -339,8 +351,9 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
                         t6.sin6_family = AF_INET6;
                         memcpy(&t6.sin6_addr, target_ip6, 16);
                         t6.sin6_port = htons(target_port);
-                        sendto(udp_relay_socket6, (char*)&recv_buf[22], recv_len-22, 0,
-                               (struct sockaddr*)&t6, sizeof(t6));
+                        int fwd = sendto(udp_relay_socket6, (char*)&recv_buf[22], recv_len-22, 0,
+                                         (struct sockaddr*)&t6, sizeof(t6));
+                        if (fwd > 0) InterlockedExchangeAdd64(&g_trafficReceived, fwd);
                     }
                 }
             }
@@ -374,8 +387,9 @@ DWORD WINAPI udp_relay_server(LPVOID arg)
                             send_buf[20] = (dest_port>>8)&0xFF;
                             send_buf[21] = (dest_port>>0)&0xFF;
                             memcpy(&send_buf[22], recv_buf, recv_len);
-                            sendto(cfg->udp_send_sock, (char*)send_buf, 22+recv_len, 0,
-                                   (struct sockaddr*)&cfg->udp_relay_addr, sizeof(cfg->udp_relay_addr));
+                            int sent = sendto(cfg->udp_send_sock, (char*)send_buf, 22+recv_len, 0,
+                                              (struct sockaddr*)&cfg->udp_relay_addr, sizeof(cfg->udp_relay_addr));
+                            if (sent > 22) InterlockedExchangeAdd64(&g_trafficSent, sent - 22);
                         }
                     }
                 }
@@ -755,6 +769,7 @@ DWORD WINAPI one_way_relay(LPVOID arg)
     RELAY_PAIR *pair = cfg->pair;
     SOCKET from = cfg->from;
     SOCKET to   = cfg->to;
+    volatile LONG64 *total = from == pair->sock_client ? &g_trafficSent : &g_trafficReceived;
     free(cfg);
 
     char *buf = (char *)malloc(131072);  // 128 KB per-direction buffer
@@ -763,8 +778,10 @@ DWORD WINAPI one_way_relay(LPVOID arg)
         int len;
         while ((len = recv(from, buf, 131072, 0)) > 0)
         {
-            if (send_all(to, buf, len) == SOCKET_ERROR)
-                break;
+            int written;
+            int result = send_all(to, buf, len, &written);
+            if (written) InterlockedExchangeAdd64(total, written);
+            if (result == SOCKET_ERROR) break;
         }
         free(buf);
     }
@@ -1016,6 +1033,7 @@ static DWORD WINAPI relay_worker(LPVOID arg)
         default:                                       // RS_SEND
             if (n == 0) { relay_dir_end(d); continue; }
             InterlockedExchangeAdd64(&d->bytes, (LONG64)n);
+            InterlockedExchangeAdd64(d == &d->rc->dir[0] ? &g_trafficSent : &g_trafficReceived, (LONG64)n);
             d->off += n;
             if (d->off < d->len) posted = relay_post_send(d);
             else if (d->len < RELAY_BUF_SIZE / 4) posted = relay_post_wait(d);   // lightly used: drop the buffer

@@ -7,7 +7,8 @@ param(
     [switch]$NoSign
 )
 
-$WinDivertPath = "C:\WinDivert-2.2.2-A"
+$DefaultWinDivertPath = "C:\WinDivert-2.2.2-A"
+$LocalWinDivertPath = Join-Path (Split-Path -Parent $PSScriptRoot) "build\WinDivert-2.2.2-A"
 $SourcePath = "src"
 # Core split across modular translation units (see src\pb_internal.h).
 $SourceFile = "ProxyBridge.c pb_util.c pb_process.c pb_rules.c pb_proxy.c pb_dns.c pb_socks5.c pb_http.c pb_conntrack.c pb_relay.c pb_sockmap.c"
@@ -22,18 +23,23 @@ $TimestampServer = "http://timestamp.digicert.com"
 $Arch = if ([Environment]::Is64BitProcess) { "x64" } else { "x86" }
 Write-Host "Architecture: $Arch" -ForegroundColor Cyan
 
+$WinDivertPath = @($DefaultWinDivertPath, $LocalWinDivertPath) | Where-Object {
+    (Test-Path -LiteralPath (Join-Path $_ "include\windivert.h") -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $_ "$Arch\WinDivert.lib") -PathType Leaf)
+} | Select-Object -First 1
+
+if (-not $WinDivertPath) {
+    Write-Host "ERROR: WinDivert SDK files for $Arch not found." -ForegroundColor Red
+    Write-Host "Extract WinDivert-2.2.2-A to $DefaultWinDivertPath or $LocalWinDivertPath" -ForegroundColor Yellow
+    exit 1
+}
+
 if (Test-Path $OutputDir) {
     Write-Host "Removing existing output directory..." -ForegroundColor Yellow
     Remove-Item $OutputDir -Recurse -Force
 }
 Write-Host "Creating output directory: $OutputDir" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
-
-if (-not (Test-Path $WinDivertPath)) {
-    Write-Host "ERROR: WinDivert not found at: $WinDivertPath" -ForegroundColor Red
-    Write-Host "Please update the path in this script or install WinDivert" -ForegroundColor Yellow
-    exit 1
-}
 
 function Compile-MSVC {
     Write-Host "`nCompiling DLL with MSVC..." -ForegroundColor Green
