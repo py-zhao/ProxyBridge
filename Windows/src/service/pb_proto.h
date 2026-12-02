@@ -19,7 +19,7 @@
 #define PB_SERVICE_NAME  L"ProxyBridgeSvc"
 #define PB_PIPE_CTL      L"\\\\.\\pipe\\ProxyBridgeCtl"
 #define PB_PIPE_EVT      L"\\\\.\\pipe\\ProxyBridgeEvt"
-#define PB_PROTO_VERSION 7   // 7：支持重连后复用服务中的活动配置。
+#define PB_PROTO_VERSION 8   // 8：支持客户端主动退出后台服务。
 #define PB_MSG_MAX       (64u * 1024u)
 #define PB_STR_MAX       (32u * 1024u)
 #define PB_NULL_STR      0xFFFFFFFFu
@@ -48,7 +48,8 @@ enum {
                               // 请求可追加 u32 withTotals，支持时响应末尾追加 u64 发送总量、u64 接收总量。
     PBOP_GET_PROFILE,         // () -> 是否运行、是否启用、配置与原生编号
     PBOP_SAVE_PROFILE,        // 配置指纹与原生编号 -> bool
-    PBOP_RESET_PROFILE        // () -> bool
+    PBOP_RESET_PROFILE,       // () -> bool
+    PBOP_EXIT_SERVICE         // () -> 是否接受退出请求
 };
 #define PB_FLOW_ROW_MAX (12u * 4u + (4u + 39u) + (4u + 63u))   // largest encoded flow row, in bytes
 #define PB_PROFILE_CFG_LIMIT 32

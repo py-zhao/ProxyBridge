@@ -924,13 +924,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             DialogBoxW(g_hInst, MAKEINTRESOURCEW(IDD_ABOUT), hwnd, AboutDlgProc);
             return 0;
         case IDM_TRAY_SHOW: ShowMainWindow(hwnd); return 0;
-        case IDM_TRAY_EXIT: g_reallyExit = TRUE; DestroyWindow(hwnd); return 0;
+        case IDM_TRAY_EXIT: g_reallyExit = TRUE; SendMessageW(hwnd, WM_CLOSE, 0, 0); return 0;
         }
         return 0;
     }
 
     case WM_CLOSE:
         if (g_closeToTray && !g_reallyExit) { ShowWindow(hwnd, SW_HIDE); return 0; }
+        if (!g_api.dll) PB_RequestServiceExit();
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:

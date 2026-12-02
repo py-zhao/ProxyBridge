@@ -213,6 +213,8 @@ static BOOL IpcSaveProfile(const PBProfileIds *ids)
 
 static BOOL IpcResetProfile(void) { PBIPC_BEGIN(PBOP_RESET_PROFILE); PBIPC_END(); }
 
+static BOOL PB_RequestServiceExit(void) { PBIPC_BEGIN(PBOP_EXIT_SERVICE); PBIPC_END(); }
+
 static void PB_CloseService(void)
 {
     if (!g_ipcInit) return;
@@ -240,11 +242,17 @@ static void PbIpcTryStartService(void)
     SC_HANDLE svc = OpenServiceW(scm, PB_SERVICE_NAME, SERVICE_START | SERVICE_QUERY_STATUS);
     if (svc)
     {
-        StartServiceW(svc, 0, NULL);
+        BOOL attempted = FALSE;
         SERVICE_STATUS st;
-        for (int i = 0; i < 50; i++)    // up to ~5 s for START_PENDING -> RUNNING
+        for (int i = 0; i < 50; i++)
         {
             if (!QueryServiceStatus(svc, &st) || st.dwCurrentState == SERVICE_RUNNING) break;
+            // 刚退出就重新打开时，等服务清理完驱动再启动。
+            if (st.dwCurrentState == SERVICE_STOPPED)
+            {
+                if (attempted || (!StartServiceW(svc, 0, NULL) && GetLastError() != ERROR_SERVICE_ALREADY_RUNNING)) break;
+                attempted = TRUE;
+            }
             Sleep(100);
         }
         CloseServiceHandle(svc);

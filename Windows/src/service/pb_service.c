@@ -5,7 +5,7 @@
 // drives the engine over two named pipes (see pb_proto.h). This is why ProxyBridge.exe no
 // longer needs "Run as administrator".
 //
-// 服务持有引擎和活动配置，客户端退出只关闭两条管道。
+// 服务持有引擎和活动配置，客户端可主动请求停止服务并卸载驱动。
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <wchar.h>
 #include "pb_proto.h"
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -36,7 +37,7 @@
 #define PB_SIDS_KEY L"SOFTWARE\\ProxyBridge\\AllowedSids"
 
 static SERVICE_STATUS_HANDLE g_ssh = NULL;
-static SERVICE_STATUS        g_status;
+enum { STOP_REQUESTED = 1, STOP_WITH_DRIVER };
 static volatile LONG         g_stop = 0;
 static HANDLE                g_worker = NULL;     // thread running the accept/serve loop
 
@@ -52,12 +53,13 @@ static PBProfileIds g_profile_ids;
 
 static void SetState(DWORD state, DWORD exitCode)
 {
-    g_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
-    g_status.dwCurrentState = state;
-    g_status.dwControlsAccepted = (state == SERVICE_START_PENDING) ? 0 : (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN);
-    g_status.dwWin32ExitCode = exitCode;
-    g_status.dwWaitHint = (state == SERVICE_STOP_PENDING || state == SERVICE_START_PENDING) ? 10000 : 0;
-    if (g_ssh) SetServiceStatus(g_ssh, &g_status);
+    SERVICE_STATUS status = {0};
+    status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+    status.dwCurrentState = state;
+    status.dwControlsAccepted = (state == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
+    status.dwWin32ExitCode = exitCode;
+    status.dwWaitHint = (state == SERVICE_STOP_PENDING || state == SERVICE_START_PENDING) ? 10000 : 0;
+    if (g_ssh) SetServiceStatus(g_ssh, &status);
 }
 
 static BOOL WriteEvent(const BYTE *buf, DWORD len)
@@ -261,6 +263,10 @@ static BOOL Dispatch(const BYTE *req, DWORD reqLen, PbW *resp)
         ret = g_api.Stop();
         if (ret) g_engine_running = FALSE;
         break;
+    case PBOP_EXIT_SERVICE:
+        if (!r.ok || r.pos != r.len) return FALSE;
+        ret = InterlockedCompareExchange(&g_stop, STOP_WITH_DRIVER, 0) == 0;
+        break;
     default: return FALSE;
     }
     if (ret && ((op >= PBOP_ADD_PROXY && op <= PBOP_DELETE_PROXY) ||
@@ -276,7 +282,13 @@ static void ClosePipes(void)
     EnterCriticalSection(&g_evt_lock);
     if (g_evt != INVALID_HANDLE_VALUE) { DisconnectNamedPipe(g_evt); CloseHandle(g_evt); g_evt = INVALID_HANDLE_VALUE; }
     LeaveCriticalSection(&g_evt_lock);
-    if (g_ctl != INVALID_HANDLE_VALUE) { DisconnectNamedPipe(g_ctl); CloseHandle(g_ctl); g_ctl = INVALID_HANDLE_VALUE; }
+    if (g_ctl != INVALID_HANDLE_VALUE)
+    {
+        // 主动退出时保留管道里尚未读取的退出回执。
+        if (g_stop != STOP_WITH_DRIVER) DisconnectNamedPipe(g_ctl);
+        CloseHandle(g_ctl);
+        g_ctl = INVALID_HANDLE_VALUE;
+    }
 }
 
 static BOOL LooksLikeSid(const wchar_t *p)
@@ -473,7 +485,7 @@ static void ServeClient(void)
         PbW w; PbW_Init(&w, rsp, sizeof(rsp));
         if (!Dispatch(req, n, &w) || !w.ok) break;       // malformed -> drop the client
         DWORD wr = 0;
-        if (!WriteFile(g_ctl, rsp, w.len, &wr, NULL)) break;
+        if (!WriteFile(g_ctl, rsp, w.len, &wr, NULL) || g_stop) break;
     }
 
     InterlockedExchange(&g_evt_live, 0);
@@ -508,6 +520,7 @@ static DWORD WINAPI WorkerMain(LPVOID arg)
             CloseHandle(ct);
         }
         if (cj.ok && !g_stop) ServeClient();
+        if (g_stop == STOP_WITH_DRIVER) SetState(SERVICE_STOP_PENDING, 0);
         ClosePipes();
     }
     return 0;
@@ -517,13 +530,61 @@ static void WINAPI SvcCtrl(DWORD code)
 {
     if (code == SERVICE_CONTROL_STOP || code == SERVICE_CONTROL_SHUTDOWN)
     {
+        if (g_stop) return;
         SetState(SERVICE_STOP_PENDING, 0);
-        InterlockedExchange(&g_stop, 1);
+        if (InterlockedCompareExchange(&g_stop, STOP_REQUESTED, 0) != 0) return;
         if (g_worker) CancelSynchronousIo(g_worker);          // unblock ReadFile / ConnectNamedPipe
         // wake a ConnectNamedPipe that has not started yet
         HANDLE h = CreateFileW(PB_PIPE_CTL, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
+}
+
+static BOOL IsInstalledWinDivert(SC_HANDLE driver)
+{
+    wchar_t path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+    if (!len || len >= ARRAYSIZE(path)) return FALSE;
+    wchar_t *name = wcsrchr(path, L'\\');
+    if (!name) return FALSE;
+    ++name;
+    if (wcscpy_s(name, ARRAYSIZE(path) - (size_t)(name - path), L"WinDivert64.sys")) return FALSE;
+
+    union { QUERY_SERVICE_CONFIGW info; BYTE buffer[8192]; } config;
+    DWORD needed;
+    if (!QueryServiceConfigW(driver, &config.info, sizeof(config), &needed) ||
+        config.info.dwServiceType != SERVICE_KERNEL_DRIVER) return FALSE;
+
+    // 驱动服务名是共享的，只处理安装目录内的驱动。
+    wchar_t *image = config.info.lpBinaryPathName;
+    if (!image) return FALSE;
+    if (*image == L'"')
+    {
+        wchar_t *end = wcschr(++image, L'"');
+        if (!end || end[1]) return FALSE;
+        *end = L'\0';
+    }
+    if (wcsncmp(image, L"\\??\\", 4) == 0 || wcsncmp(image, L"\\\\?\\", 4) == 0) image += 4;
+    return CompareStringOrdinal(path, -1, image, -1, TRUE) == CSTR_EQUAL;
+}
+
+static void UnloadWinDivert(void)
+{
+    SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!scm) return;
+    SC_HANDLE driver = OpenServiceW(scm, L"WinDivert", SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | DELETE);
+    if (driver)
+    {
+        if (IsInstalledWinDivert(driver))
+        {
+            SERVICE_STATUS status;
+            ControlService(driver, SERVICE_CONTROL_STOP, &status);
+            if (QueryServiceStatus(driver, &status) && status.dwCurrentState == SERVICE_STOPPED)
+                DeleteService(driver);
+        }
+        CloseServiceHandle(driver);
+    }
+    CloseServiceHandle(scm);
 }
 
 static void WINAPI SvcMain(DWORD argc, LPWSTR *argv)
@@ -562,6 +623,7 @@ static void WINAPI SvcMain(DWORD argc, LPWSTR *argv)
     WaitForSingleObject(g_worker, INFINITE);
     CloseHandle(g_worker); g_worker = NULL;
     if (g_engine_running) g_api.Stop();
+    if (g_stop == STOP_WITH_DRIVER) UnloadWinDivert();
     if (log_folder != INVALID_HANDLE_VALUE) CloseHandle(log_folder);
     if (g_test_thread) CloseHandle(g_test_thread);
     DeleteCriticalSection(&g_evt_lock);
